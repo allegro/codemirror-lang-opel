@@ -6,6 +6,10 @@ import type { CompletionSource } from '@codemirror/autocomplete';
 import type { EditorView } from '@codemirror/view';
 import { opel, opelExtensions, opelLanguage, opelLinter } from '../../src';
 import type { OpelRuntime } from '../../src';
+import { createOpelLanguageSupport } from '../../src/language';
+import { createOpelLintSource } from '../../src/linter';
+import { createRuntimeContext } from '../../src/runtime';
+import { geometryRuntime } from '../support/geometry-runtime';
 
 function prepare(input: string, extensions: Extension = opel()) {
   const pos = input.indexOf('│');
@@ -30,6 +34,27 @@ async function complete(input: string, extensions?: Extension) {
 
 async function labels(input: string, extensions?: Extension) {
   return (await complete(input, extensions))?.options.map(({ label }) => label);
+}
+
+async function applyCompletion(state: EditorState, name: string) {
+  const result = await completeState(state);
+  const option = result?.options.find(({ label }) => label === name);
+  if (!result || typeof option?.apply !== 'function') {
+    throw new Error(`Expected an apply function for ${name}`);
+  }
+  let updated = state;
+  option.apply(
+    {
+      state,
+      dispatch: (spec: TransactionSpec) => {
+        updated = state.update(spec).state;
+      },
+    } as EditorView,
+    option,
+    result.from,
+    result.to ?? state.selection.main.head
+  );
+  return updated;
 }
 
 describe('autocomplete context awareness', () => {
@@ -60,15 +85,20 @@ user.na`);
     expect(result?.options).toHaveLength(0);
   });
 
-  it('uses the nearest lambda and only declarations before the cursor', async () => {
+  it('suggests parameters and local declarations inside a lambda body', async () => {
     expect(await labels('item -> it│')).toContain('item');
     expect(await labels('(item, index) -> { val local = 1; │ }')).toEqual(
       expect.arrayContaining(['item', 'index', 'local'])
     );
+  });
+
+  it('excludes parameters from sibling lambdas', async () => {
     const sibling = await labels('val f = item -> item; other -> it│');
     expect(sibling).toEqual(expect.arrayContaining(['f', 'other']));
     expect(sibling).not.toContain('item');
+  });
 
+  it('suggests val names only after their initializers', async () => {
     const initializer = await labels('val pick = it│; val item = 1; pick');
     expect(initializer).not.toContain('item');
     expect(initializer).not.toContain('pick');
@@ -79,16 +109,19 @@ user.na`);
     );
   });
 
-  it('keeps scope inside an unfinished and an unreachable if branch', async () => {
+  it('suggests locals and parameters inside an unfinished if branch', async () => {
     expect(
       await labels('val local = 1; item -> if (item != null) lo│')
     ).toEqual(expect.arrayContaining(['local', 'item']));
+  });
+
+  it('suggests locals and parameters inside an unreachable else branch', async () => {
     expect(await labels('val local = 1; item -> if (true) 0 else │')).toEqual(
       expect.arrayContaining(['local', 'item'])
     );
   });
 
-  it('registers language data alongside the editor’s own source', () => {
+  it('provides OPEL suggestions alongside the editor’s own suggestions', async () => {
     const ownSource: CompletionSource = ({ pos }) => ({
       from: pos,
       options: [{ label: 'custom' }],
@@ -97,18 +130,20 @@ user.na`);
       opel(),
       opelLanguage.data.of({ autocomplete: ownSource }),
     ]);
-    expect(state.languageDataAt('autocomplete', 0)).toEqual(
-      expect.arrayContaining([ownSource, expect.any(Function)])
+    const sources = state.languageDataAt<CompletionSource>('autocomplete', 0);
+    expect(sources).toHaveLength(2);
+    const context = new CompletionContext(state, 0, true);
+    const results = await Promise.all(sources.map((source) => source(context)));
+    const suggestions = results.flatMap(
+      (result) => result?.options.map(({ label }) => label) ?? []
     );
-    expect(state.languageDataAt('autocomplete', 0)).toHaveLength(2);
+    expect(suggestions).toEqual(expect.arrayContaining(['if', 'custom']));
   });
 });
 
 describe('runtime name completions', () => {
-  const runtime: OpelRuntime = { globals: { axisScale: { type: 'number' } } };
-
   it('suggests globals with opel(options) and prefers a local with the same name', async () => {
-    const support = opel({ runtime });
+    const support = opel({ runtime: geometryRuntime });
     expect(await labels('axi│', support)).toContain('axisScale');
     const result = await complete('val axisScale = 1; axi│', support);
     expect(
@@ -118,13 +153,18 @@ describe('runtime name completions', () => {
     ]);
   });
 
-  it.each([true, false])(
-    'updates the source when a runtime is replaced (lint enabled: %s)',
-    async (enableLinter) => {
+  it.each([
+    { label: 'lint enabled', enableLinter: true },
+    { label: 'lint disabled', enableLinter: false },
+  ])(
+    'updates the source when a runtime is replaced ($label)',
+    async ({ enableLinter }) => {
       const compartment = new Compartment();
       const oldState = prepare(
         'axi│',
-        compartment.of(opelExtensions({ runtime, enableLinter }))
+        compartment.of(
+          opelExtensions({ runtime: geometryRuntime, enableLinter })
+        )
       );
       const newState = oldState.update({
         effects: compartment.reconfigure(
@@ -150,7 +190,7 @@ describe('runtime name completions', () => {
   );
 
   it('reads locals independently in editors sharing extensions', async () => {
-    const extensions = opelExtensions({ runtime });
+    const extensions = opelExtensions({ runtime: geometryRuntime });
     const first = prepare('val first = 1; │', extensions);
     const second = prepare('val second = 2; │', extensions);
     for (const [state, local, other] of [
@@ -167,7 +207,7 @@ describe('runtime name completions', () => {
   });
 
   it.each([
-    { name: 'valid', runtime, reports: 0, hasGlobal: true },
+    { name: 'valid', runtime: geometryRuntime, reports: 0, hasGlobal: true },
     {
       name: 'warning',
       runtime: { globals: { axisScale: { description: 1 } } },
@@ -205,7 +245,7 @@ describe('runtime name completions', () => {
   );
 
   it('keeps standalone linting configurable without autocomplete', () => {
-    const lint = opelLinter({ runtime });
+    const lint = opelLinter({ runtime: geometryRuntime });
     const state = prepare('axisScale', opelLanguage);
     expect(lint({ state } as EditorView)).toEqual([]);
     expect(state.languageDataAt('autocomplete', 0)).toEqual([]);
@@ -213,8 +253,10 @@ describe('runtime name completions', () => {
 });
 
 describe('runtime function completions', () => {
-  const runtime: OpelRuntime = {
+  const runtime = {
+    ...geometryRuntime,
     globals: {
+      ...geometryRuntime.globals,
       direct: { $ref: 'Alias', description: 'Local description' },
       inherited: { $ref: 'Alias' },
       localRef: {
@@ -223,27 +265,23 @@ describe('runtime function completions', () => {
       },
     },
     schemas: {
+      ...geometryRuntime.schemas,
       Alias: { $ref: 'Shape', description: 'Alias description' },
       Shape: {
-        type: 'object',
-        description: 'Shape description',
+        ...geometryRuntime.schemas.Shape,
         deprecated: 'Use Vector',
       },
     },
     functions: {
+      ...geometryRuntime.functions,
       sketch: {
-        description: 'Draws <shape>.',
+        ...geometryRuntime.functions.sketch,
         signatures: [
+          ...geometryRuntime.functions.sketch.signatures,
           {
             parameters: [
-              { name: 'preset', schema: { type: 'integer' } },
+              { name: 'filled', schema: { type: 'boolean' } },
               { name: 'label', schema: { type: 'string' }, optional: true },
-            ],
-            returns: { $ref: 'Shape' },
-          },
-          {
-            parameters: [
-              { schema: { type: 'string' } },
               { schema: { type: 'number' }, optional: true },
             ],
             returns: true,
@@ -251,15 +289,28 @@ describe('runtime function completions', () => {
           },
         ],
       },
-      oldCall: {
+      deprecatedGlobalFunction: {
         deprecated: 'Use sketch',
         signatures: [{ parameters: [], returns: true }],
       },
-      oldOverloads: {
+      deprecatedSignature: {
         signatures: [{ parameters: [], returns: true, deprecated: true }],
       },
+      recursiveFunction: {
+        signatures: [
+          {
+            parameters: [],
+            returns: {
+              $ref: '#/$defs/Tree',
+              $defs: {
+                Tree: { type: 'array', items: { $ref: '#/$defs/Tree' } },
+              },
+            },
+          },
+        ],
+      },
     },
-  };
+  } satisfies OpelRuntime;
   const support = opel({ runtime });
 
   it('lists each function once with signatures and deprecation information', async () => {
@@ -269,21 +320,24 @@ describe('runtime function completions', () => {
     expect(sketches?.[0]).toMatchObject({
       type: 'function',
       info: [
-        'sketch(preset: integer, label?: string): Shape',
-        'sketch(string, [number]): unknown (Deprecated: Use a preset number)',
+        'sketch(preset: 1 | 2): Shape',
+        'sketch(description: string): unknown',
+        'sketch(filled: boolean, label?: string, [number]): unknown (Deprecated: Use a preset number)',
         'Draws <shape>.',
       ].join('\n'),
     });
     expect(sketches?.[0].detail).toBeUndefined();
-    expect(options?.find(({ label }) => label === 'oldCall')).toMatchObject({
-      detail: 'Deprecated',
-      info: 'oldCall(): unknown\nDeprecated: Use sketch',
-    });
     expect(
-      options?.find(({ label }) => label === 'oldOverloads')
+      options?.find(({ label }) => label === 'deprecatedGlobalFunction')
     ).toMatchObject({
       detail: 'Deprecated',
-      info: 'oldOverloads(): unknown (Deprecated)',
+      info: 'deprecatedGlobalFunction(): unknown\nDeprecated: Use sketch',
+    });
+    expect(
+      options?.find(({ label }) => label === 'deprecatedSignature')
+    ).toMatchObject({
+      detail: 'Deprecated',
+      info: 'deprecatedSignature(): unknown (Deprecated)',
     });
   });
 
@@ -306,9 +360,7 @@ describe('runtime function completions', () => {
     const alias = await complete('val draw = sketch; if (true) dr│', support);
     expect(alias?.options.find(({ label }) => label === 'draw')).toMatchObject({
       type: 'function',
-      info: expect.stringContaining(
-        'draw(preset: integer, label?: string): Shape'
-      ),
+      info: expect.stringContaining('draw(preset: 1 | 2): Shape'),
     });
     const shadow = await complete('val sketch = 1; ske│', support);
     expect(shadow?.options.filter(({ label }) => label === 'sketch')).toEqual([
@@ -324,26 +376,9 @@ describe('runtime function completions', () => {
     ['ske│tch(1)', 'sketch(│1)'],
     ['outer(ske│)', 'outer(sketch(│))'],
   ])(
-    'applies sketch at %s with the caret in its call',
+    'applies the correct function at %s with the caret in its call',
     async (input, expected) => {
-      const state = prepare(input, support);
-      const result = await completeState(state);
-      const sketch = result?.options.find(({ label }) => label === 'sketch');
-      if (!result || typeof sketch?.apply !== 'function') {
-        throw new Error('Expected a sketch completion with an apply function');
-      }
-      let updated = state;
-      sketch.apply(
-        {
-          state,
-          dispatch: (spec: TransactionSpec) => {
-            updated = state.update(spec).state;
-          },
-        } as EditorView,
-        sketch,
-        result.from,
-        result.to ?? state.selection.main.head
-      );
+      const updated = await applyCompletion(prepare(input, support), 'sketch');
       const pos = updated.selection.main.head;
       expect(updated.sliceDoc(0, pos) + '│' + updated.sliceDoc(pos)).toBe(
         expected
@@ -356,29 +391,162 @@ describe('runtime function completions', () => {
     }
   );
 
+  it.each([
+    { input: "'ske│'", expected: "'sketch'", extensions: support },
+    { input: "'ske│", expected: "'sketch", extensions: support },
+    {
+      input: 'val ske│tch = 1; sketch',
+      expected: 'val sketch = 1; sketch',
+      extensions: support,
+    },
+    {
+      input: 'val sketch = x -> x; (ske│, x) -> x',
+      expected: 'val sketch = x -> x; (sketch, x) -> x',
+    },
+  ])(
+    'inserts a plain name at $input',
+    async ({ input, expected, extensions }) => {
+      const updated = await applyCompletion(
+        prepare(input, extensions),
+        'sketch'
+      );
+      expect(updated.doc.toString()).toBe(expected);
+    }
+  );
+
   it('formats recursive local return types without repeating the reference', async () => {
-    const extensions = opel({
-      runtime: {
-        functions: {
-          recursive: {
-            signatures: [
-              {
-                parameters: [],
-                returns: {
-                  $ref: '#/$defs/Tree',
-                  $defs: {
-                    Tree: { type: 'array', items: { $ref: '#/$defs/Tree' } },
+    const result = await complete('rec│', support);
+    expect(
+      result?.options.find(({ label }) => label === 'recursiveFunction')?.info
+    ).toBe('recursiveFunction(): recursive type[]');
+  });
+
+  it('opens an editor with recursive intersections and formats their signatures', async () => {
+    const runtime: OpelRuntime = {
+      functions: {
+        recursiveIntersection: {
+          signatures: [
+            {
+              parameters: [],
+              returns: {
+                $ref: '#/$defs/Node',
+                $defs: {
+                  Node: {
+                    allOf: [
+                      {
+                        type: 'object',
+                        properties: { child: { $ref: '#/$defs/Node' } },
+                      },
+                    ],
                   },
                 },
               },
-            ],
-          },
+            },
+          ],
+        },
+        typedIntersection: {
+          signatures: [
+            { parameters: [], returns: { type: 'integer', allOf: [true] } },
+          ],
+        },
+        arrayOfIntersections: {
+          signatures: [
+            {
+              parameters: [],
+              returns: {
+                type: 'array',
+                items: { allOf: [{ enum: [1, 2] }, { enum: [2, 3] }] },
+              },
+            },
+          ],
         },
       },
-    });
-    const result = await complete('rec│', extensions);
+    };
+    const onRuntimeIssues = vi.fn();
+    for (const enableLinter of [true, false]) {
+      const extensions = opelExtensions({
+        runtime,
+        enableLinter,
+        onRuntimeIssues,
+      });
+      expect(prepare('0', extensions).doc.toString()).toBe('0');
+      const result = await complete('rec│', extensions);
+      expect(
+        result?.options.find(({ label }) => label === 'recursiveIntersection')
+          ?.info
+      ).toBe('recursiveIntersection(): { child?: recursive type }');
+      expect(
+        result?.options.find(({ label }) => label === 'typedIntersection')?.info
+      ).toBe('typedIntersection(): integer');
+      expect(
+        result?.options.find(({ label }) => label === 'arrayOfIntersections')
+          ?.info
+      ).toBe('arrayOfIntersections(): ((1 | 2) & (2 | 3))[]');
+      expect(
+        await labels(
+          'val tree = recursiveIntersection(); val leaf = tree.child; │',
+          extensions
+        )
+      ).toContain('leaf');
+      expect(
+        await labels(
+          'val tree = recursiveIntersection(); if (tree != null) │',
+          extensions
+        )
+      ).toContain('tree');
+    }
+    expect(onRuntimeIssues).not.toHaveBeenCalled();
+  });
+
+  it('keeps local reference roots intact when completion and lint share a runtime', async () => {
+    const shared = {
+      $ref: '#/$defs/Value',
+      $defs: { Value: { type: 'string' } },
+    } as const;
+    const onRuntimeIssues = vi.fn();
+    const context = createRuntimeContext(
+      {
+        ...geometryRuntime,
+        globals: {
+          ...geometryRuntime.globals,
+          wrapper: {
+            $ref: '#/$defs/Shared',
+            $defs: { Shared: shared, Value: { type: 'integer' } },
+          },
+        },
+        functions: {
+          ...geometryRuntime.functions,
+          sharedValue: { signatures: [{ parameters: [], returns: shared }] },
+        },
+      },
+      onRuntimeIssues
+    );
+    const extensions = createOpelLanguageSupport(context);
+    const lint = createOpelLintSource(context);
+    const result = await complete(
+      'val preceding = wrapper.missing; val alias = sharedValue; ali│',
+      extensions
+    );
     expect(
-      result?.options.find(({ label }) => label === 'recursive')?.info
-    ).toBe('recursive(): recursive type[]');
+      result?.options.find(({ label }) => label === 'sharedValue')?.info
+    ).toBe('sharedValue(): string');
+    expect(result?.options.find(({ label }) => label === 'alias')?.info).toBe(
+      'alias(): string'
+    );
+    expect(
+      lint({
+        state: prepare('acceptString(sharedValue())', extensions),
+      } as EditorView)
+    ).toEqual([]);
+    expect(
+      lint({
+        state: prepare('acceptInteger(sharedValue())', extensions),
+      } as EditorView)
+    ).toContainEqual(
+      expect.objectContaining({
+        message: expect.stringContaining('Type mismatch'),
+      })
+    );
+    expect(onRuntimeIssues).not.toHaveBeenCalled();
   });
 });

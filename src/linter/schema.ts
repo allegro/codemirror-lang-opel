@@ -192,8 +192,10 @@ export function resolveSchemaReference(
   schema: OpelSchema,
   root: OpelSchema,
   runtime: OpelRuntime,
+  visit?: (schema: OpelSchema) => void,
   seen = new Map<OpelSchema, Set<string>>()
 ): SchemaResolution {
+  visit?.(schema);
   const effectiveRoot = schemaRootFor(schema, root);
   const object = schemaObject(schema);
   if (
@@ -217,7 +219,13 @@ export function resolveSchemaReference(
     ) {
       const target = definitions[name] as OpelSchema;
       rememberSchemaRoot(target, effectiveRoot);
-      return resolveSchemaReference(target, effectiveRoot, runtime, seen);
+      return resolveSchemaReference(
+        target,
+        effectiveRoot,
+        runtime,
+        visit,
+        seen
+      );
     }
     return { schema: false, root: effectiveRoot };
   }
@@ -230,7 +238,13 @@ export function resolveSchemaReference(
     return { schema: false, root: effectiveRoot };
   }
   rememberSchemaRoot(external, external);
-  const resolved = resolveSchemaReference(external, external, runtime, seen);
+  const resolved = resolveSchemaReference(
+    external,
+    external,
+    runtime,
+    visit,
+    seen
+  );
   return { ...resolved, references: [ref, ...(resolved.references ?? [])] };
 }
 

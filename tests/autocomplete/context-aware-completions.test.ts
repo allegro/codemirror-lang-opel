@@ -1,10 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Compartment, EditorState } from '@codemirror/state';
-import type { Extension } from '@codemirror/state';
+import type { Extension, TransactionSpec } from '@codemirror/state';
 import { CompletionContext } from '@codemirror/autocomplete';
 import type { CompletionSource } from '@codemirror/autocomplete';
 import type { EditorView } from '@codemirror/view';
-import { vi } from 'vitest';
 import { opel, opelExtensions, opelLanguage, opelLinter } from '../../src';
 import type { OpelRuntime } from '../../src';
 
@@ -74,6 +73,10 @@ user.na`);
     expect(initializer).not.toContain('item');
     expect(initializer).not.toContain('pick');
     expect(await labels('val item = 1; │')).toContain('item');
+    expect(await labels('val item = it│')).not.toContain('item');
+    expect(await labels('val item = 1 val next = item; │')).toEqual(
+      expect.arrayContaining(['item', 'next'])
+    );
   });
 
   it('keeps scope inside an unfinished and an unreachable if branch', async () => {
@@ -131,10 +134,12 @@ describe('runtime name completions', () => {
           })
         ),
       }).state;
-      expect(await completeState(oldState)).toMatchObject({
-        options: expect.arrayContaining([
-          { label: 'axisScale', type: 'variable', detail: 'runtime global' },
-        ]),
+      const oldResult = await completeState(oldState);
+      expect(
+        oldResult?.options.find(({ label }) => label === 'axisScale')
+      ).toMatchObject({
+        type: 'variable',
+        detail: 'runtime global',
       });
       const newLabels = (await completeState(newState))?.options.map(
         ({ label }) => label
@@ -204,5 +209,176 @@ describe('runtime name completions', () => {
     const state = prepare('axisScale', opelLanguage);
     expect(lint({ state } as EditorView)).toEqual([]);
     expect(state.languageDataAt('autocomplete', 0)).toEqual([]);
+  });
+});
+
+describe('runtime function completions', () => {
+  const runtime: OpelRuntime = {
+    globals: {
+      direct: { $ref: 'Alias', description: 'Local description' },
+      inherited: { $ref: 'Alias' },
+      localRef: {
+        $ref: '#/$defs/Local',
+        $defs: { Local: { description: 'Local schema description' } },
+      },
+    },
+    schemas: {
+      Alias: { $ref: 'Shape', description: 'Alias description' },
+      Shape: {
+        type: 'object',
+        description: 'Shape description',
+        deprecated: 'Use Vector',
+      },
+    },
+    functions: {
+      sketch: {
+        description: 'Draws <shape>.',
+        signatures: [
+          {
+            parameters: [
+              { name: 'preset', schema: { type: 'integer' } },
+              { name: 'label', schema: { type: 'string' }, optional: true },
+            ],
+            returns: { $ref: 'Shape' },
+          },
+          {
+            parameters: [
+              { schema: { type: 'string' } },
+              { schema: { type: 'number' }, optional: true },
+            ],
+            returns: true,
+            deprecated: 'Use a preset number',
+          },
+        ],
+      },
+      oldCall: {
+        deprecated: 'Use sketch',
+        signatures: [{ parameters: [], returns: true }],
+      },
+      oldOverloads: {
+        signatures: [{ parameters: [], returns: true, deprecated: true }],
+      },
+    },
+  };
+  const support = opel({ runtime });
+
+  it('lists each function once with signatures and deprecation information', async () => {
+    const options = (await complete('ske│', support))?.options;
+    const sketches = options?.filter(({ label }) => label === 'sketch');
+    expect(sketches).toHaveLength(1);
+    expect(sketches?.[0]).toMatchObject({
+      type: 'function',
+      info: [
+        'sketch(preset: integer, label?: string): Shape',
+        'sketch(string, [number]): unknown (Deprecated: Use a preset number)',
+        'Draws <shape>.',
+      ].join('\n'),
+    });
+    expect(sketches?.[0].detail).toBeUndefined();
+    expect(options?.find(({ label }) => label === 'oldCall')).toMatchObject({
+      detail: 'Deprecated',
+      info: 'oldCall(): unknown\nDeprecated: Use sketch',
+    });
+    expect(
+      options?.find(({ label }) => label === 'oldOverloads')
+    ).toMatchObject({
+      detail: 'Deprecated',
+      info: 'oldOverloads(): unknown (Deprecated)',
+    });
+  });
+
+  it('shows globals’ closest description and inherited deprecation notice', async () => {
+    const options = (await complete('│', support))?.options;
+    expect(options?.find(({ label }) => label === 'direct')).toMatchObject({
+      type: 'variable',
+      detail: 'Deprecated',
+      info: 'Local description\nDeprecated: Use Vector',
+    });
+    expect(options?.find(({ label }) => label === 'inherited')?.info).toBe(
+      'Alias description\nDeprecated: Use Vector'
+    );
+    expect(options?.find(({ label }) => label === 'localRef')?.info).toBe(
+      'Local schema description'
+    );
+  });
+
+  it('retains signatures under a local alias and honors shadowing', async () => {
+    const alias = await complete('val draw = sketch; if (true) dr│', support);
+    expect(alias?.options.find(({ label }) => label === 'draw')).toMatchObject({
+      type: 'function',
+      info: expect.stringContaining(
+        'draw(preset: integer, label?: string): Shape'
+      ),
+    });
+    const shadow = await complete('val sketch = 1; ske│', support);
+    expect(shadow?.options.filter(({ label }) => label === 'sketch')).toEqual([
+      { label: 'sketch', type: 'variable', detail: 'declared variable' },
+    ]);
+  });
+
+  it.each([
+    ['ske│', 'sketch(│)'],
+    ['val draw = ske│; draw', 'val draw = sketch(│); draw'],
+    ['ske│(1)', 'sketch(│1)'],
+    ['ske│()', 'sketch(│)'],
+    ['ske│tch(1)', 'sketch(│1)'],
+    ['outer(ske│)', 'outer(sketch(│))'],
+  ])(
+    'applies sketch at %s with the caret in its call',
+    async (input, expected) => {
+      const state = prepare(input, support);
+      const result = await completeState(state);
+      const sketch = result?.options.find(({ label }) => label === 'sketch');
+      if (!result || typeof sketch?.apply !== 'function') {
+        throw new Error('Expected a sketch completion with an apply function');
+      }
+      let updated = state;
+      sketch.apply(
+        {
+          state,
+          dispatch: (spec: TransactionSpec) => {
+            updated = state.update(spec).state;
+          },
+        } as EditorView,
+        sketch,
+        result.from,
+        result.to ?? state.selection.main.head
+      );
+      const pos = updated.selection.main.head;
+      expect(updated.sliceDoc(0, pos) + '│' + updated.sliceDoc(pos)).toBe(
+        expected
+      );
+      if (expected === 'sketch(│1)') {
+        expect(
+          opelLinter({ runtime })({ state: updated } as EditorView)
+        ).toEqual([]);
+      }
+    }
+  );
+
+  it('formats recursive local return types without repeating the reference', async () => {
+    const extensions = opel({
+      runtime: {
+        functions: {
+          recursive: {
+            signatures: [
+              {
+                parameters: [],
+                returns: {
+                  $ref: '#/$defs/Tree',
+                  $defs: {
+                    Tree: { type: 'array', items: { $ref: '#/$defs/Tree' } },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      },
+    });
+    const result = await complete('rec│', extensions);
+    expect(
+      result?.options.find(({ label }) => label === 'recursive')?.info
+    ).toBe('recursive(): recursive type[]');
   });
 });

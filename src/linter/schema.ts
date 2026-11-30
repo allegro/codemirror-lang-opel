@@ -2,7 +2,7 @@ import type { OpelRuntime, OpelSchema } from '../types';
 
 // Runtime schemas are frozen. Track originating documents separately so derived
 // properties and union branches retain the roots needed by local references.
-const SCHEMA_ROOTS = new WeakMap<object, OpelSchema>();
+let SCHEMA_ROOTS = new WeakMap<object, OpelSchema>();
 const SCHEMA_BRANCH_ROOTS = new WeakMap<object, OpelSchema[]>();
 const SCHEMA_BRANCH_REFERENCES = new WeakMap<
   object,
@@ -10,6 +10,7 @@ const SCHEMA_BRANCH_REFERENCES = new WeakMap<
 >();
 // allOf sibling constraints do not participate in branch-specific property checks.
 const OWN_SCHEMA_CONSTRAINTS = new WeakSet<object>();
+const ACTIVE_INTERSECTIONS = new WeakMap<object, Set<OpelSchema>>();
 
 type AdditionalMapEntry = {
   possibleNames: ReadonlySet<string> | undefined;
@@ -50,6 +51,25 @@ export function schemaRootFor(
   fallback: OpelSchema
 ): OpelSchema {
   return isRecord(schema) ? (SCHEMA_ROOTS.get(schema) ?? fallback) : fallback;
+}
+
+export function schemaBranchRoot(
+  schema: object,
+  index: number,
+  fallback: OpelSchema
+): OpelSchema {
+  return SCHEMA_BRANCH_ROOTS.get(schema)?.[index] ?? fallback;
+}
+
+// Cursor inference must not leave roots behind for the linter.
+export function withIsolatedSchemaRoots<T>(run: () => T): T {
+  const previous = SCHEMA_ROOTS;
+  SCHEMA_ROOTS = new WeakMap<object, OpelSchema>();
+  try {
+    return run();
+  } finally {
+    SCHEMA_ROOTS = previous;
+  }
 }
 
 // Flatten oneOf branches, deduplicating only when shape and resolution context match.
@@ -245,11 +265,11 @@ export function resolveSchemaReference(
   schema: OpelSchema,
   root: OpelSchema,
   runtime: OpelRuntime,
-  visit?: (schema: OpelSchema) => void,
+  options: { readOnly?: boolean; visit?: (schema: OpelSchema) => void } = {},
   seen = new Map<OpelSchema, Set<string>>()
 ): SchemaResolution {
-  visit?.(schema);
-  const effectiveRoot = schemaRootFor(schema, root);
+  options.visit?.(schema);
+  const effectiveRoot = options.readOnly ? root : schemaRootFor(schema, root);
   const object = schemaObject(schema);
   if (
     !object ||
@@ -271,12 +291,14 @@ export function resolveSchemaReference(
       Object.prototype.hasOwnProperty.call(definitions, name)
     ) {
       const target = definitions[name] as OpelSchema;
-      rememberSchemaRoot(target, effectiveRoot);
+      if (!options.readOnly) {
+        rememberSchemaRoot(target, effectiveRoot);
+      }
       return resolveSchemaReference(
         target,
         effectiveRoot,
         runtime,
-        visit,
+        options,
         seen
       );
     }
@@ -290,12 +312,14 @@ export function resolveSchemaReference(
   if (external === undefined) {
     return { schema: false, root: effectiveRoot };
   }
-  rememberSchemaRoot(external, external);
+  if (!options.readOnly) {
+    rememberSchemaRoot(external, external);
+  }
   const resolved = resolveSchemaReference(
     external,
     external,
     runtime,
-    visit,
+    options,
     seen
   );
   return { ...resolved, references: [ref, ...(resolved.references ?? [])] };
@@ -649,13 +673,12 @@ export function resolveSchemaVariants(
   const nextSeen = new Set(seen);
   nextSeen.add(resolved.schema);
   if (Array.isArray(object.oneOf)) {
-    const branchRoots = SCHEMA_BRANCH_ROOTS.get(object);
     const branchReferences = SCHEMA_BRANCH_REFERENCES.get(object);
     const alternatives = object.oneOf.flatMap((child, index) =>
       withSchemaReferences(
         resolveSchemaVariants(
           child as OpelSchema,
-          branchRoots?.[index] ?? resolved.root,
+          schemaBranchRoot(object, index, resolved.root),
           runtime,
           nextSeen
         ),
@@ -669,13 +692,12 @@ export function resolveSchemaVariants(
     );
   }
   if (Array.isArray(object.anyOf)) {
-    const branchRoots = SCHEMA_BRANCH_ROOTS.get(object);
     const branchReferences = SCHEMA_BRANCH_REFERENCES.get(object);
     const alternatives = object.anyOf.flatMap((child, index) =>
       withSchemaReferences(
         resolveSchemaVariants(
           child as OpelSchema,
-          branchRoots?.[index] ?? resolved.root,
+          schemaBranchRoot(object, index, resolved.root),
           runtime,
           nextSeen
         ),
@@ -689,26 +711,38 @@ export function resolveSchemaVariants(
     );
   }
   if (Array.isArray(object.allOf)) {
-    const branches = object.allOf.map((child) =>
-      resolveSchemaVariants(
-        child as OpelSchema,
-        resolved.root,
-        runtime,
-        nextSeen
-      )
-    );
-    const ownConstraints = { ...object };
-    delete ownConstraints.allOf;
-    if (Object.keys(ownConstraints).length > 0) {
-      OWN_SCHEMA_CONSTRAINTS.add(ownConstraints);
-      branches.push([
-        { schema: ownConstraints as OpelSchema, root: resolved.root },
-      ]);
+    const activeRoots =
+      ACTIVE_INTERSECTIONS.get(object) ?? new Set<OpelSchema>();
+    if (activeRoots.has(resolved.root)) {
+      // A recursive property starts its own resolution. Leave its type open.
+      return [{ ...resolved, schema: true }];
     }
-    return withSchemaReferences(
-      intersectSchemaAlternatives(branches, resolved.root, runtime),
-      resolved.references
-    );
+    ACTIVE_INTERSECTIONS.set(object, activeRoots);
+    activeRoots.add(resolved.root);
+    try {
+      const branches = object.allOf.map((child) =>
+        resolveSchemaVariants(
+          child as OpelSchema,
+          resolved.root,
+          runtime,
+          nextSeen
+        )
+      );
+      const ownConstraints = { ...object };
+      delete ownConstraints.allOf;
+      if (Object.keys(ownConstraints).length > 0) {
+        OWN_SCHEMA_CONSTRAINTS.add(ownConstraints);
+        branches.push([
+          { schema: ownConstraints as OpelSchema, root: resolved.root },
+        ]);
+      }
+      return withSchemaReferences(
+        intersectSchemaAlternatives(branches, resolved.root, runtime),
+        resolved.references
+      );
+    } finally {
+      activeRoots.delete(resolved.root);
+    }
   }
   return [resolved];
 }

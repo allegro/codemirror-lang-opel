@@ -114,7 +114,7 @@ const extensions = opelExtensions({
 });
 ```
 
-Use `[opel({ runtime })]` with `opel` imported from the package to offer runtime globals and functions in an editor with lint disabled.
+Use `[opel({ runtime })]` with `opel` imported from the package to offer runtime autocompletion in an editor with lint disabled.
 
 The named receiver above makes these expressions type-check:
 

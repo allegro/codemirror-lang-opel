@@ -233,6 +233,31 @@ describe('runtime-compatible map keys', () => {
     ]);
   });
 
+  it('uses the possible string keys when checking discriminator guards', () => {
+    const source = 'val map = {1: 42, mixedKey: runtimeValue};';
+
+    expect(
+      lint(`${source} if (map.missing == 'circle') unknownValue else null`, {
+        runtime,
+      })
+    ).toEqual([
+      expect.objectContaining({
+        severity: 'error',
+        message: expect.stringContaining('Property "missing" is not defined'),
+      }),
+    ]);
+    expect(
+      lint(`${source} if (map.id == 'circle') unknownValue else null`, {
+        runtime,
+      })
+    ).toEqual([
+      expect.objectContaining({
+        severity: 'error',
+        message: expect.stringContaining('Unknown symbol "unknownValue".'),
+      }),
+    ]);
+  });
+
   it('reports errors in both the computed key and its value', () => {
     expect(lint('{missingKey(): missingValue}')).toEqual([
       expect.objectContaining({

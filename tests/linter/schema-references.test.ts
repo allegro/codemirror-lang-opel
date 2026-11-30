@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { resolveSchemaReference } from '../../src/linter/schema';
+import {
+  createUnionSchema,
+  resolveSchemaReference,
+  resolveSchemaVariants,
+} from '../../src/linter/schema';
 import type { OpelRuntime, OpelSchema } from '../../src/types';
 
 describe('schema reference cycle guards', () => {
@@ -28,4 +32,30 @@ describe('schema reference cycle guards', () => {
     expect([a, b]).toContain(resolved.schema);
     expect([a, b]).toContain(resolved.root);
   });
+});
+
+it('deduplicates joined variants with the same schema, root and ordered references', () => {
+  const schema = { type: 'object' } as const;
+  const firstRoot = { title: 'first root' };
+  const secondRoot = { title: 'second root' };
+  const union = createUnionSchema(
+    [schema, schema, schema],
+    [firstRoot, secondRoot, firstRoot],
+    [
+      ['Alias', 'Shape'],
+      ['Alias', 'Shape'],
+      ['Shape', 'Alias'],
+    ]
+  );
+  const joined = createUnionSchema([union, union]);
+
+  const variants = resolveSchemaVariants(joined, joined, {});
+  expect(variants.map(({ references }) => references)).toEqual([
+    ['Alias', 'Shape'],
+    ['Alias', 'Shape'],
+    ['Shape', 'Alias'],
+  ]);
+  expect(variants[0].root).toBe(firstRoot);
+  expect(variants[1].root).toBe(secondRoot);
+  expect(variants[2].root).toBe(firstRoot);
 });

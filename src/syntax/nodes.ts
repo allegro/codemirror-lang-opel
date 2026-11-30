@@ -44,6 +44,7 @@ export const OPEL_NODE_NAMES = {
   Pairs: 'Pairs', // The collection of pairs in a map literal.
   Dot: 'Dot', // The dot operator in member access.
   Arrow: 'Arrow', // The separator before a lambda body.
+  Assign: 'Assign', // The separator before a declaration initializer.
   RParen: 'RParen', // A closing parenthesis marking a complete call.
   Semicolon: 'Semicolon', // A statement terminator.
   LogicalOr: 'LogicalOr', // The `||` logical-or operator.

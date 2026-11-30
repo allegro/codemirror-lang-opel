@@ -2,69 +2,15 @@ import { describe, expect, it } from 'vitest';
 import { opelLanguage } from '../../src/language';
 import { analyzeRuntimeSemantics } from '../../src/linter/semantics';
 import type { OpelRuntime, OpelSchema } from '../../src/types';
+import { geometryRuntime } from '../support/geometry-runtime';
 import { lint } from '../support/test-utils';
 
-const shapeSchemas = {
-  Shape: {
-    oneOf: [{ $ref: 'Circle' }, { $ref: 'Square' }, { type: 'null' }],
-  },
-  NonNullShape: { oneOf: [{ $ref: 'Circle' }, { $ref: 'Square' }] },
-  Circle: {
-    type: 'object',
-    properties: {
-      id: { type: 'string' },
-      kind: { type: 'string', const: 'circle' },
-      radius: { type: 'number' },
-    },
-    required: ['id', 'kind', 'radius'],
-    additionalProperties: false,
-  },
-  Square: {
-    type: 'object',
-    properties: {
-      id: { type: 'string' },
-      kind: { type: 'string', const: 'square' },
-      side: { type: 'number' },
-    },
-    required: ['id', 'kind', 'side'],
-    additionalProperties: false,
-  },
-} satisfies Record<string, OpelSchema>;
-
-const geometryRuntime: OpelRuntime = {
-  functions: {
-    sketch: {
-      signatures: [
-        {
-          parameters: [
-            { name: 'preset', schema: { type: 'integer', enum: [1, 2] } },
-          ],
-          returns: { $ref: 'Shape' },
-        },
-        {
-          parameters: [{ name: 'description', schema: { type: 'string' } }],
-          returns: true,
-        },
-      ],
-    },
-    nonNullShape: {
-      signatures: [{ parameters: [], returns: { $ref: 'NonNullShape' } }],
-    },
-  },
-  schemas: shapeSchemas,
-  methods: {
-    Circle: {
-      circleMethod: {
-        signatures: [{ parameters: [], returns: { type: 'string' } }],
-      },
-    },
-  },
-};
+const shapeSchemas = geometryRuntime.schemas;
 
 function diagnosticsWith(
   message: string,
   source: string,
-  runtime = geometryRuntime
+  runtime: OpelRuntime = geometryRuntime
 ) {
   return lint(source, { runtime }).filter((diagnostic) =>
     diagnostic.message.includes(message)

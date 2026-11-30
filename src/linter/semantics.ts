@@ -19,6 +19,7 @@ import { isValueCompatibleWithSchema as isSchemaValueCompatible } from './schema
 import {
   isRecord,
   schemaObject,
+  schemaBranchRoot,
   schemaRootFor,
   createUnionSchema,
   createMapLiteralSchema,
@@ -26,6 +27,7 @@ import {
   schemaForAdditionalProperty,
   schemaForNumericMapKey,
   combineSchemaValues,
+  resolveSchemaReference,
   resolveSchemaVariants,
   getSchemaTypes,
   schemaAllowsType,
@@ -52,6 +54,7 @@ const EXPRESSION_NODES = new Set<string>([
 // Unknown and impossible values use ANY_VALUE_SCHEMA and NO_VALUES_SCHEMA.
 // Undefined literals are unavailable; errors suppress dependent diagnostics.
 type StablePath = { root: string; segments: string[] };
+const LAMBDA_RETURN_ROOTS = new WeakMap<OpelSignature, OpelSchema>();
 type Value = SchemaValue & {
   callable?: OpelCallable;
   error?: boolean;
@@ -1511,6 +1514,7 @@ function analyzeLambda(
   if (returnValue.mayReadNull) {
     LAMBDA_RETURN_MAY_READ_NULL.add(signature);
   }
+  LAMBDA_RETURN_ROOTS.set(signature, schemaRootForValue(returnValue));
   return callableValue({ signatures: [signature] });
 }
 
@@ -2368,13 +2372,31 @@ function quoted(value: unknown): string {
   return typeof value === 'string' ? JSON.stringify(value) : String(value);
 }
 
-// Format a schema for display, keeping cycle detection local to each path.
-export function schemaDescription(
+// Show compositions directly in completions without expanding intersections.
+export function completionSchemaDescription(
+  schema: OpelSchema,
+  runtime: OpelRuntime,
+  returnSignature?: OpelSignature
+): string {
+  const root =
+    (returnSignature && LAMBDA_RETURN_ROOTS.get(returnSignature)) ?? schema;
+  return (
+    schemaDisplayName(schema, runtime) ??
+    schemaDescription(schema, root, runtime, new Set(), { remaining: 128 })
+  );
+}
+
+// Keep cycle detection local to each path.
+function schemaDescription(
   schema: OpelSchema,
   root: OpelSchema,
   runtime: OpelRuntime,
-  seen: ReadonlySet<OpelSchema> = new Set()
+  seen: ReadonlySet<OpelSchema> = new Set(),
+  displayBudget?: { remaining: number }
 ): string {
+  if (displayBudget && displayBudget.remaining-- <= 0) {
+    return '…';
+  }
   if (schema === true) {
     return 'unknown';
   }
@@ -2386,12 +2408,14 @@ export function schemaDescription(
   }
   const nextSeen = new Set(seen).add(schema);
 
-  const branches = resolveSchemaVariants(schema, root, runtime);
+  const describe = (child: OpelSchema, childRoot: OpelSchema) =>
+    schemaDescription(child, childRoot, runtime, nextSeen, displayBudget);
+  const branches = displayBudget
+    ? [resolveSchemaReference(schema, root, runtime, { readOnly: true })]
+    : resolveSchemaVariants(schema, root, runtime);
   if (branches.length > 1) {
     return branches
-      .map((branch) =>
-        schemaDescription(branch.schema, branch.root, runtime, nextSeen)
-      )
+      .map((branch) => describe(branch.schema, branch.root))
       .join(' | ');
   }
 
@@ -2412,6 +2436,32 @@ export function schemaDescription(
   if (!object) {
     return 'unknown';
   }
+  nextSeen.add(resolved.schema);
+  if (displayBudget) {
+    const union = object.oneOf ?? object.anyOf;
+    if (Array.isArray(union)) {
+      const members = union.map((child, index) =>
+        describe(child, schemaBranchRoot(object, index, resolved.root))
+      );
+      return (
+        members.filter((member) => member !== 'never').join(' | ') || 'never'
+      );
+    }
+    if (Array.isArray(object.allOf)) {
+      const { allOf, ...own } = object;
+      const members = [...allOf, own]
+        .map((child) => describe(child, resolved.root))
+        .filter((member) => member !== 'unknown');
+      if (members.includes('never')) {
+        return 'never';
+      }
+      return members.length > 1
+        ? members
+            .map((member) => (member.includes(' | ') ? `(${member})` : member))
+            .join(' & ')
+        : (members[0] ?? 'unknown');
+    }
+  }
   if (object.const !== undefined) {
     return quoted(object.const);
   }
@@ -2427,18 +2477,16 @@ export function schemaDescription(
   if (object.nullable) {
     typeNames.push('null');
   }
-  nextSeen.add(resolved.schema);
   if (typeNames.length === 1 && typeNames[0] === 'array') {
     const item =
       object.items !== undefined
-        ? schemaDescription(
-            object.items as OpelSchema,
-            resolved.root,
-            runtime,
-            nextSeen
-          )
+        ? describe(object.items as OpelSchema, resolved.root)
         : 'unknown';
-    return `${item}[]`;
+    const element =
+      displayBudget && (item.includes(' | ') || item.includes(' & '))
+        ? `(${item})`
+        : item;
+    return `${element}[]`;
   }
   if (typeNames.length > 0 && !typeNames.includes('object')) {
     return typeNames.join(' | ');
@@ -2455,7 +2503,7 @@ export function schemaDescription(
   const propertyText = Object.entries(properties)
     .map(
       ([name, value]) =>
-        `${name}${required.has(name) ? '' : '?'}: ${schemaDescription(value as OpelSchema, resolved.root, runtime, nextSeen)}`
+        `${name}${required.has(name) ? '' : '?'}: ${describe(value as OpelSchema, resolved.root)}`
     )
     .join('; ');
   if (
@@ -2559,7 +2607,7 @@ function availableProperties(
   return [...names].sort();
 }
 
-export function schemaDisplayName(
+function schemaDisplayName(
   schema: OpelSchema,
   runtime: OpelRuntime
 ): string | undefined {

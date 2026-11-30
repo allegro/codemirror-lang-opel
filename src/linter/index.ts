@@ -4,6 +4,7 @@ import type { EditorView } from '@codemirror/view';
 import type { SyntaxNode, SyntaxNodeRef } from '@lezer/common';
 import type { OpelOptions } from '../types';
 import { createRuntimeContext } from '../runtime';
+import type { RuntimeContext } from '../runtime';
 import { analyzeRuntimeSemantics } from './semantics';
 import { analyzeDelimiters, unsupportedLogicalKeywordNear } from './delimiters';
 import { resolveParseErrorMessage } from './parse-error-message';
@@ -95,11 +96,16 @@ function isInsideNode(node: SyntaxNodeRef, type: string): boolean {
 }
 
 export function opelLinter(options: OpelOptions = {}) {
-  const { warnOnLambdaDefinitions = true } = options;
-  const runtimeContext = createRuntimeContext(
-    options.runtime,
-    options.onRuntimeIssues
+  return createOpelLintSource(
+    createRuntimeContext(options.runtime, options.onRuntimeIssues),
+    options.warnOnLambdaDefinitions
   );
+}
+
+export function createOpelLintSource(
+  runtimeContext: RuntimeContext,
+  warnOnLambdaDefinitions = true
+) {
   const runtimeNames = new Set([
     ...Object.keys(runtimeContext.runtime.globals ?? {}),
     ...Object.keys(runtimeContext.runtime.functions ?? {}),

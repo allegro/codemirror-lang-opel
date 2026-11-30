@@ -10,6 +10,7 @@ export const OPEL_NODE_NAMES = {
   FieldName: 'FieldName', // The name of a field, when present.
   Expression: 'Expression', // Any OPEL expression.
   IfExpression: 'IfExpression', // A conditional `if (...) ... else ...` expression.
+  Else: 'else', // The start of the alternative branch.
   OrExpression: 'OrExpression', // A chain of logical-or expressions.
   AndExpression: 'AndExpression', // A chain of logical-and expressions.
   EqualityExpression: 'EqualityExpression', // An equality or inequality expression.
@@ -42,7 +43,9 @@ export const OPEL_NODE_NAMES = {
   Pair: 'Pair', // One key/value pair in a map literal.
   Pairs: 'Pairs', // The collection of pairs in a map literal.
   Dot: 'Dot', // The dot operator in member access.
+  Arrow: 'Arrow', // The separator before a lambda body.
   RParen: 'RParen', // A closing parenthesis marking a complete call.
+  Semicolon: 'Semicolon', // A statement terminator.
   LogicalOr: 'LogicalOr', // The `||` logical-or operator.
   LogicalAnd: 'LogicalAnd', // The `&&` logical-and operator.
   EqualityOp: 'EqualityOp', // The `==` equality operator.

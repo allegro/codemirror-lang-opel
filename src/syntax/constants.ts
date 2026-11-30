@@ -1,12 +1,3 @@
-export const OPEL_KEYWORDS = [
-  'val',
-  'if',
-  'else',
-  'true',
-  'false',
-  'null',
-] as const;
-
 export const OPEL_KEYWORD_COMPLETIONS = [
   { label: 'val', type: 'keyword', detail: 'variable declaration' },
   { label: 'if', type: 'keyword', detail: 'conditional expression' },

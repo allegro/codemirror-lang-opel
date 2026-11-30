@@ -1,5 +1,5 @@
 import type { Diagnostic } from '@codemirror/lint';
-import type { SyntaxNode } from '@lezer/common';
+import type { SyntaxNode, Tree } from '@lezer/common';
 import type {
   OpelCallable,
   OpelMethodReceiver,
@@ -226,7 +226,20 @@ export function analyzeRuntimeSemantics(
   context: RuntimeContext,
   options: SemanticAnalysisOptions = {}
 ): Diagnostic[] {
-  const ctx: SemanticContext = {
+  const ctx = createSemanticContext(source, context, options);
+  const body = tree.getChild(NODE.Body);
+  if (body) {
+    analyzeScopeBody(body, createEnvironment(), ctx);
+  }
+  return ctx.diagnostics;
+}
+
+function createSemanticContext(
+  source: string,
+  context: RuntimeContext,
+  options: SemanticAnalysisOptions = {}
+): SemanticContext {
+  return {
     source,
     runtime: context.runtime,
     diagnostics: [],
@@ -235,23 +248,86 @@ export function analyzeRuntimeSemantics(
       options.suppressUnknownIdentifierAt ?? new Set(),
     remainingGuardReplays: MAX_SAVED_GUARD_REPLAYS,
   };
-  const body = tree.getChild(NODE.Body);
-  if (body) {
-    analyzeScopeBody(body, createEnvironment(), ctx);
-  }
-  return ctx.diagnostics;
 }
 
-// Infer each initializer before inserting its binding; declarations are visible in source order.
+export function visibleBindingsAt(
+  tree: Tree,
+  source: string,
+  position: number,
+  context: RuntimeContext
+) {
+  const ctx = createSemanticContext(source, context);
+  const path: SyntaxNode[] = [];
+  // Lezer can end an unfinished expression before the whitespace at the cursor.
+  const anchor = source.slice(0, position).trimEnd().length;
+  let node: SyntaxNode | null = tree.resolveInner(anchor, -1);
+  for (; node; node = node.parent) {
+    path.push(node);
+  }
+
+  let env = createEnvironment();
+  for (const node of path.reverse()) {
+    if (node.name === NODE.Body) {
+      bindDeclarations(node, env, ctx, position);
+    } else if (node.name === NODE.FunctionInstantiation) {
+      const arrow = node.getChild(NODE.Arrow);
+      if (arrow && arrow.to <= position) {
+        env = cloneEnvironment(env);
+        bindLambdaParameters(node, env, ctx);
+      }
+    } else if (node.name === NODE.IfExpression) {
+      const test = node.getChild(NODE.Expression);
+      const close = node.getChild(NODE.RParen);
+      if (test && close && close.to <= position) {
+        const condition = conditionFromValue(
+          analyzeBooleanOperand(test, env, ctx),
+          env,
+          ctx.runtime
+        );
+        const otherwise = node.getChild(NODE.Else);
+        env = cloneEnvironment(
+          env,
+          otherwise && otherwise.to <= position
+            ? condition.whenFalse
+            : condition.whenTrue
+        );
+      }
+    }
+  }
+  return env;
+}
+
 function analyzeScopeBody(
   body: SyntaxNode,
   env: Environment,
   ctx: SemanticContext
 ): Value {
+  const bindings = bindDeclarations(body, env, ctx);
+  const expression = body.getChild(NODE.Expression);
+  const result = expression
+    ? analyzeExpression(expression, env, ctx)
+    : { schema: ANY_VALUE_SCHEMA };
+  addUnusedBindingDiagnostics(bindings, ctx);
+  return result;
+}
+
+// Infer each initializer before inserting its binding; declarations are visible in source order.
+function bindDeclarations(
+  body: SyntaxNode,
+  env: Environment,
+  ctx: SemanticContext,
+  position?: number
+): Binding[] {
   const bindings: Binding[] = [];
   const declarations = body.getChild(NODE.Declarations);
   if (declarations) {
     for (const declaration of declarations.getChildren(NODE.Declaration)) {
+      if (
+        position !== undefined &&
+        (declaration.to > position || !declaration.getChild(NODE.Semicolon))
+      ) {
+        break;
+      }
       const nameNode = declaration
         .getChild(NODE.VariableName)
         ?.getChild(NODE.Identifier);
@@ -298,12 +374,7 @@ function analyzeScopeBody(
       }
     }
   }
-  const expression = body.getChild(NODE.Expression);
-  const result = expression
-    ? analyzeExpression(expression, env, ctx)
-    : { schema: ANY_VALUE_SCHEMA };
-  addUnusedBindingDiagnostics(bindings, ctx);
-  return result;
+  return bindings;
 }
 
 function addUnusedBindingDiagnostics(
@@ -1418,6 +1489,30 @@ function analyzeLambda(
   env: Environment,
   ctx: SemanticContext
 ): Value {
+  const body = node.getChild(NODE.FunctionBody);
+  const localEnvironment = cloneEnvironment(env);
+  const bindings = bindLambdaParameters(node, localEnvironment, ctx);
+  const returnValue = body?.firstChild
+    ? analyzeExpression(body.firstChild, localEnvironment, ctx)
+    : { schema: ANY_VALUE_SCHEMA };
+  addUnusedBindingDiagnostics(bindings, ctx);
+  const signature: OpelSignature = {
+    parameters: bindings.map(
+      ({ name }): OpelParameter => ({ name, schema: ANY_VALUE_SCHEMA })
+    ),
+    returns: returnValue.schema,
+  };
+  if (returnValue.mayReadNull) {
+    LAMBDA_RETURN_MAY_READ_NULL.add(signature);
+  }
+  return callableValue({ signatures: [signature] });
+}
+
+function bindLambdaParameters(
+  node: SyntaxNode,
+  env: Environment,
+  ctx: SemanticContext
+): Binding[] {
   const params = node.getChild(NODE.LambdaParams);
   const singleParam = params
     ?.getChild(NODE.SingleParam)
@@ -1427,14 +1522,9 @@ function analyzeLambda(
     : ((params?.getChild(NODE.MultiParam) ?? params)?.getChildren(
         NODE.Identifier
       ) ?? []);
-  const names = paramNodes.map((param) =>
-    ctx.source.slice(param.from, param.to)
-  );
-  const body = node.getChild(NODE.FunctionBody);
-  const localEnvironment = cloneEnvironment(env);
   const bindings = paramNodes.map(
-    (param, index): Binding => ({
-      name: names[index],
+    (param): Binding => ({
+      name: ctx.source.slice(param.from, param.to),
       from: param.from,
       to: param.to,
       kind: 'lambda parameter',
@@ -1446,22 +1536,9 @@ function analyzeLambda(
     })
   );
   for (const binding of bindings) {
-    localEnvironment.set(binding.name, binding);
+    env.set(binding.name, binding);
   }
-  const returnValue = body?.firstChild
-    ? analyzeExpression(body.firstChild, localEnvironment, ctx)
-    : { schema: ANY_VALUE_SCHEMA };
-  addUnusedBindingDiagnostics(bindings, ctx);
-  const signature: OpelSignature = {
-    parameters: names.map(
-      (name): OpelParameter => ({ name, schema: ANY_VALUE_SCHEMA })
-    ),
-    returns: returnValue.schema,
-  };
-  if (returnValue.mayReadNull) {
-    LAMBDA_RETURN_MAY_READ_NULL.add(signature);
-  }
-  return callableValue({ signatures: [signature] });
+  return bindings;
 }
 
 function analyzePostfixExpression(

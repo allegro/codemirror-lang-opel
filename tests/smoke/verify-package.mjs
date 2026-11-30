@@ -1,4 +1,5 @@
 import { EditorState } from '@codemirror/state';
+import { CompletionContext } from '@codemirror/autocomplete';
 import {
   opel,
   opelLanguage,
@@ -20,6 +21,18 @@ if (typeof opelExtensions !== 'function') {
 
 if (typeof opelLinter !== 'function') {
   throw new Error('opelLinter export is not callable');
+}
+
+for (const [support, name] of [
+  [opel(), 'if'],
+  [opel({ runtime: { globals: { axisScale: true } } }), 'axisScale'],
+]) {
+  const state = EditorState.create({ extensions: support });
+  const [source] = state.languageDataAt('autocomplete', 0);
+  const result = source(new CompletionContext(state, 0, true));
+  if (!result?.options.some((option) => option.label === name)) {
+    throw new Error(`expected opel() to suggest ${name}`);
+  }
 }
 
 const extensions = opelExtensions();

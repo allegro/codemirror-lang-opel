@@ -1,15 +1,39 @@
 import { syntaxTree } from '@codemirror/language';
+import { pickedCompletion } from '@codemirror/autocomplete';
+import { EditorSelection } from '@codemirror/state';
+import type { EditorView } from '@codemirror/view';
+import type { SyntaxNode, Tree } from '@lezer/common';
 import type {
+  Completion,
   CompletionContext,
   CompletionResult,
 } from '@codemirror/autocomplete';
+import {
+  completionSchemaDescription,
+  visibleBindingsAt,
+} from '../linter/semantics';
+import {
+  resolveSchemaReference,
+  withIsolatedSchemaRoots,
+} from '../linter/schema';
+import type { RuntimeContext } from '../runtime';
 import { OPEL_KEYWORD_COMPLETIONS } from '../syntax/constants';
 import { OPEL_NODE_NAMES as NODE } from '../syntax/nodes';
+import type { OpelCallable, OpelRuntime, OpelSchema } from '../types';
 
 /**
  * Creates an autocomplete extension for OPEL
  */
-export function opelCompletions() {
+export function opelCompletions(runtimeContext: RuntimeContext) {
+  const { runtime } = runtimeContext;
+  const runtimeCompletions = [
+    ...Object.entries(runtime.globals ?? {}).map(([name, schema]) =>
+      globalCompletion(name, schema, runtime)
+    ),
+    ...Object.entries(runtime.functions ?? {}).map(([name, callable]) =>
+      functionCompletion(name, callable, runtime)
+    ),
+  ];
   return (context: CompletionContext): CompletionResult | null => {
     const word = context.matchBefore(/[\w$]*/);
     if (!word || (word.from === word.to && !context.explicit)) {
@@ -18,23 +42,6 @@ export function opelCompletions() {
 
     const tree = syntaxTree(context.state);
     const nodeBefore = tree.resolveInner(context.pos, -1);
-
-    // Get all declared variables from declarations in the document.
-    const declaredVariables: string[] = [];
-    tree.cursor().iterate((node) => {
-      if (node.name === NODE.VariableName) {
-        const varName = context.state.doc.sliceString(node.from, node.to);
-        if (!declaredVariables.includes(varName)) {
-          declaredVariables.push(varName);
-        }
-      }
-    });
-
-    const variableCompletions = declaredVariables.map((name) => ({
-      label: name,
-      type: 'variable',
-      detail: 'declared variable',
-    }));
 
     // Check context to determine what to suggest
     const parent = nodeBefore.parent;
@@ -54,17 +61,203 @@ export function opelCompletions() {
       parent?.name === NODE.MethodCall;
 
     if (isAfterDot) {
-      // After a dot, suggest methods
       return {
         from: word.from,
         options: [],
       };
     }
 
-    // Default: suggest keywords and variables
-    return {
-      from: word.from,
-      options: [...OPEL_KEYWORD_COMPLETIONS, ...variableCompletions],
-    };
+    return withIsolatedSchemaRoots(() => {
+      const bindings = visibleBindingsAt(
+        tree,
+        context.state.doc.toString(),
+        context.pos,
+        runtimeContext
+      );
+      const localCompletions = Array.from(bindings.values(), (binding) => {
+        if (binding.value.callable) {
+          return functionCompletion(
+            binding.name,
+            binding.value.callable,
+            runtime
+          );
+        }
+        return variableCompletion(binding.name, {
+          detail: binding.kind === 'val' ? 'declared variable' : binding.kind,
+        });
+      });
+      return {
+        from: word.from,
+        options: [
+          ...OPEL_KEYWORD_COMPLETIONS,
+          ...localCompletions,
+          ...runtimeCompletions.filter(({ label }) => !bindings.has(label)),
+        ],
+      };
+    });
   };
+}
+
+function variableCompletion(
+  label: string,
+  options: Pick<Completion, 'detail' | 'info'>
+): Completion {
+  return { label, type: 'variable', ...options };
+}
+
+function deprecationNotice(deprecated: OpelCallable['deprecated']) {
+  if (!deprecated) {
+    return undefined;
+  }
+  return typeof deprecated === 'string'
+    ? `Deprecated: ${deprecated}`
+    : 'Deprecated';
+}
+
+function globalCompletion(
+  name: string,
+  schema: OpelSchema,
+  runtime: OpelRuntime
+): Completion {
+  let description: string | undefined;
+  let deprecated: OpelCallable['deprecated'];
+  // Use this schema's description and deprecation first.
+  // Follow references to fill in either value if it is missing.
+  resolveSchemaReference(schema, schema, runtime, {
+    readOnly: true,
+    visit(current) {
+      if (typeof current !== 'boolean') {
+        description ??= current.description;
+        deprecated ??= current.deprecated;
+      }
+    },
+  });
+
+  return variableCompletion(name, {
+    detail: deprecated ? 'Deprecated' : 'runtime global',
+    info:
+      [description, deprecationNotice(deprecated)].filter(Boolean).join('\n') ||
+      undefined,
+  });
+}
+
+function functionCompletion(
+  name: string,
+  callable: OpelCallable,
+  runtime: OpelRuntime
+): Completion {
+  const deprecated =
+    callable.deprecated ||
+    (callable.signatures.length > 0 &&
+      callable.signatures.every((signature) => signature.deprecated));
+
+  let info: string | undefined;
+  return {
+    label: name,
+    type: 'function',
+    detail: deprecated ? 'Deprecated' : undefined,
+    get info() {
+      info ??= [
+        ...callable.signatures.map((signature) => {
+          const parameters = signature.parameters.map(
+            ({ name, schema, optional }) => {
+              const type = completionSchemaDescription(schema, runtime);
+              if (typeof name === 'string' && name) {
+                return `${name}${optional ? '?' : ''}: ${type}`;
+              }
+              return optional ? `[${type}]` : type;
+            }
+          );
+          const text = `${name}(${parameters.join(', ')}): ${completionSchemaDescription(signature.returns, runtime, signature)}`;
+          const notice = deprecationNotice(signature.deprecated);
+          return notice ? `${text} (${notice})` : text;
+        }),
+        callable.description,
+        deprecationNotice(callable.deprecated),
+      ]
+        .filter(Boolean)
+        .join('\n');
+      return info || undefined;
+    },
+    apply: insertFunctionCall,
+  };
+}
+
+function canInsertCall(source: string, tree: Tree, position: number) {
+  let node: SyntaxNode | null = tree.resolveInner(position, -1);
+  for (; node; node = node.parent) {
+    if (
+      node.name === NODE.StringLiteral ||
+      node.name === NODE.VariableName ||
+      node.name === NODE.LambdaParams ||
+      (node.name === NODE.Declaration &&
+        position < (node.getChild(NODE.Assign)?.to ?? Infinity))
+    ) {
+      return false;
+    }
+  }
+
+  // The parser recovers an unfinished string as an expression after the quote.
+  let quote: string | undefined;
+  for (let i = 0; i < position; i++) {
+    const character = source[i];
+    if (quote) {
+      if (character === '\\') {
+        i++;
+      } else if (
+        character === quote ||
+        character === '\n' ||
+        character === '\r'
+      ) {
+        quote = undefined;
+      }
+    } else if (character === "'" || character === '"') {
+      quote = character;
+    }
+  }
+  return quote === undefined;
+}
+
+function insertFunctionCall(
+  view: EditorView,
+  completion: Completion,
+  from: number,
+  to: number
+) {
+  const { state } = view;
+  const tree = syntaxTree(state);
+  const source = state.doc.toString();
+  const { main } = state.selection;
+  const prefix = state.sliceDoc(from, to);
+  const changes = state.changeByRange((range) => {
+    const start = range.from + from - main.from;
+    const end = to === main.from ? range.to : range.from + to - main.from;
+    if (
+      range !== main &&
+      (start < 0 ||
+        end > state.doc.length ||
+        state.sliceDoc(start, start + prefix.length) !== prefix)
+    ) {
+      return { range };
+    }
+
+    const tail = /^([\w$]*)(\s*\()?/.exec(state.sliceDoc(end));
+    const trailingName = tail?.[1] ?? '';
+    const opening = tail?.[2];
+    const call = canInsertCall(source, tree, end);
+    const insert =
+      call && !opening ? `${completion.label}()` : completion.label;
+    return {
+      changes: { from: start, to: end + trailingName.length, insert },
+      range: EditorSelection.cursor(
+        start + completion.label.length + (call ? (opening?.length ?? 1) : 0)
+      ),
+    };
+  });
+  view.dispatch({
+    ...changes,
+    annotations: pickedCompletion.of(completion),
+    scrollIntoView: true,
+    userEvent: 'input.complete',
+  });
 }

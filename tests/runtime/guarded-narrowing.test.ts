@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { opelLanguage } from '../../src/language';
+import { analyzeRuntimeSemantics } from '../../src/linter/semantics';
 import type { OpelRuntime, OpelSchema } from '../../src/types';
 import { lint } from '../support/test-utils';
 
@@ -70,6 +72,348 @@ function diagnosticsWith(
 }
 
 describe('null-guarded semantic analysis', () => {
+  it('uses the schema of a surviving route with no explicit child guard', () => {
+    const shape = (
+      kind: string,
+      member: string,
+      nullable: boolean
+    ): OpelSchema => {
+      const payload = {
+        type: 'object',
+        nullable,
+        properties: { [member]: { type: 'number' } },
+        required: [member],
+        additionalProperties: false,
+      } as const;
+      return {
+        type: 'object',
+        properties: {
+          kind: { const: kind },
+          details: {
+            type: 'object',
+            properties: { payload },
+            required: ['payload'],
+            additionalProperties: false,
+          },
+        },
+        required: ['kind', 'details'],
+        additionalProperties: false,
+      };
+    };
+    const source = `val p = shape.details.payload;
+      if ((shape.kind == 'circle' && p != null) || shape.kind != 'circle')
+        if (shape.kind != 'oval') p.radius else null
+      else null`;
+    const runtime = (nullableSquare: boolean): OpelRuntime => ({
+      globals: {
+        shape: {
+          oneOf: [
+            shape('circle', 'radius', true),
+            shape('square', 'radius', nullableSquare),
+            shape('oval', 'diameter', true),
+          ],
+        },
+      },
+    });
+    expect(lint(source, { runtime: runtime(false) })).toEqual([]);
+    expect(lint(source, { runtime: runtime(true) })).toEqual([
+      expect.objectContaining({
+        severity: 'warning',
+        message: expect.stringContaining(
+          'Property "radius" is only defined for some variants'
+        ),
+      }),
+    ]);
+  });
+
+  it('uses the matching child fact when a parent guard follows a correlated OR', () => {
+    const payload = {
+      type: 'object',
+      nullable: true,
+      properties: { radius: { type: 'number' } },
+      required: ['radius'],
+      additionalProperties: false,
+    } as const;
+    const runtime: OpelRuntime = {
+      ...geometryRuntime,
+      globals: { flag: { type: 'boolean' } },
+      schemas: {
+        ...shapeSchemas,
+        Circle: {
+          ...shapeSchemas.Circle,
+          properties: { ...shapeSchemas.Circle.properties, payload },
+          required: [...shapeSchemas.Circle.required, 'payload'],
+        },
+        Square: {
+          ...shapeSchemas.Square,
+          properties: { ...shapeSchemas.Square.properties, payload },
+          required: [...shapeSchemas.Square.required, 'payload'],
+        },
+      },
+    };
+    const withTriangle: OpelRuntime = {
+      ...runtime,
+      schemas: {
+        ...runtime.schemas,
+        NonNullShape: {
+          oneOf: [{ $ref: 'Circle' }, { $ref: 'Square' }, { $ref: 'Triangle' }],
+        },
+        Triangle: {
+          type: 'object',
+          properties: {
+            kind: { const: 'triangle' },
+            payload: {
+              ...payload,
+              properties: { height: { type: 'number' } },
+              required: ['height'],
+            },
+          },
+          required: ['kind', 'payload'],
+          additionalProperties: false,
+        },
+      },
+    };
+    const withNestedPayload: OpelRuntime = {
+      ...withTriangle,
+      schemas: {
+        ...withTriangle.schemas,
+        ...Object.fromEntries(
+          ['Circle', 'Square', 'Triangle'].map((name) => {
+            const schema = withTriangle.schemas?.[name];
+            if (!schema || schema === true) {
+              throw new Error(`Expected a shape schema for ${name}`);
+            }
+            return [
+              name,
+              {
+                ...schema,
+                properties: {
+                  ...schema.properties,
+                  details: {
+                    type: 'object',
+                    properties: { payload: schema.properties?.payload ?? true },
+                    required: ['payload'],
+                    additionalProperties: false,
+                  },
+                },
+                required: [...(schema.required ?? []), 'details'],
+              },
+            ];
+          })
+        ),
+      },
+    };
+    for (const [declaration, child] of [
+      ['', 'shape.payload'],
+      ['val p = shape.payload;', 'p'],
+    ]) {
+      const source = `val shape = nonNullShape(); ${declaration}
+        if ((shape.kind == 'circle' && ${child} != null) ||
+            (shape.kind == 'square' && ${child} == null))
+          if (shape.kind == 'circle') ${child}.radius else null
+        else null`;
+      expect(lint(source, { runtime }), source).toEqual([]);
+      const multipleParents = source.replace(
+        "shape.kind == 'circle' &&",
+        "shape.kind != 'square' &&"
+      );
+      expect(lint(multipleParents, { runtime: withTriangle })).toEqual([]);
+      const partiallyOverlapping = multipleParents
+        .replace(
+          `shape.kind == 'square' && ${child} == null`,
+          `shape.kind != 'circle' && ${child} != null`
+        )
+        .replace(
+          "if (shape.kind == 'circle')",
+          "if (shape.kind != 'triangle')"
+        );
+      expect(lint(partiallyOverlapping, { runtime: withTriangle })).toEqual([]);
+      const nested = partiallyOverlapping.replace(
+        /shape\.payload/g,
+        'shape.details.payload'
+      );
+      expect(lint(nested, { runtime: withNestedPayload })).toEqual([]);
+
+      for (const guards of [
+        `(shape.kind == 'circle' && ${child} != null) || shape.kind == 'square'`,
+        `shape.kind == 'square' || (shape.kind == 'circle' && ${child} != null)`,
+      ]) {
+        const missingChildFact = `val shape = nonNullShape(); ${declaration}
+          if (${guards})
+            if (shape.kind == 'circle') ${child}.radius else null
+          else null`;
+        expect(lint(missingChildFact, { runtime }), missingChildFact).toEqual(
+          []
+        );
+      }
+      const overlapping = source.replace("shape.kind == 'square'", 'flag');
+      expect(lint(overlapping, { runtime })).toEqual([
+        expect.objectContaining({
+          severity: 'warning',
+          message: expect.stringContaining(
+            'Property "radius" is only defined for some variants'
+          ),
+        }),
+      ]);
+    }
+  });
+
+  it('combines a child null check with an ancestor guard in either order', () => {
+    const nullablePayload = (member: string): OpelSchema => ({
+      type: 'object',
+      nullable: true,
+      properties: { [member]: { type: 'number' } },
+      required: [member],
+      additionalProperties: false,
+    });
+    const runtime: OpelRuntime = {
+      ...geometryRuntime,
+      globals: { flag: { type: 'boolean' } },
+      schemas: {
+        ...shapeSchemas,
+        Circle: {
+          ...shapeSchemas.Circle,
+          properties: {
+            ...shapeSchemas.Circle.properties,
+            payload: nullablePayload('radius'),
+          },
+          required: [...shapeSchemas.Circle.required, 'payload'],
+        },
+        Square: {
+          ...shapeSchemas.Square,
+          properties: {
+            ...shapeSchemas.Square.properties,
+            payload: nullablePayload('side'),
+          },
+          required: [...shapeSchemas.Square.required, 'payload'],
+        },
+      },
+    };
+    for (const [declaration, payload] of [
+      ['', 'shape.payload'],
+      ['val p = shape.payload;', 'p'],
+    ]) {
+      const guards = [`${payload} != null`, "shape.kind == 'circle'"];
+      for (const order of [guards, [...guards].reverse()]) {
+        const source = `val shape = nonNullShape(); ${declaration}
+          if (${order.join(' && ')}) ${payload}.radius else null`;
+        expect(lint(source, { runtime }), source).toEqual([]);
+        expect(lint(source.replace('.radius', '.side'), { runtime })).toEqual([
+          expect.objectContaining({
+            severity: 'error',
+            message: expect.stringContaining('Property "side" is not defined'),
+          }),
+        ]);
+      }
+    }
+    const joined = `val shape = nonNullShape(); val p = shape.payload;
+      if ((p != null && flag) || (!flag && p != null))
+        if (shape.kind == 'circle') p.radius else p.side
+      else null`;
+    expect(lint(joined, { runtime })).toEqual([]);
+  });
+
+  it('keeps both negation outcomes through a long chain of saved guards', () => {
+    const guardCount = 16_385;
+    const aliases = Array.from(
+      { length: guardCount },
+      (_, index) => `val guard${index + 1} = !guard${index};`
+    ).join('\n');
+    const source = `val item = sketch(1); val guard0 = item != null;
+      ${aliases}
+      if (guard${guardCount}) null else if (guard${guardCount - 1}) item.id else missing`;
+    const tree = opelLanguage.parser.parse(source);
+    expect(
+      analyzeRuntimeSemantics(tree.topNode, source, {
+        runtime: geometryRuntime,
+      })
+    ).toEqual([]);
+  });
+
+  it('applies a saved guard in the current scope with either operand order', () => {
+    const declarations = 'val a = sketch(1); val b = sketch(2); ';
+    for (const condition of ['a != null && hasB', 'hasB && a != null']) {
+      expect(
+        lint(
+          declarations +
+            `val hasB = b != null; if (${condition}) a.id + b.id else null`,
+          { runtime: geometryRuntime }
+        )
+      ).toEqual([]);
+    }
+    expect(
+      lint(
+        'val a = sketch(1); val hasA = !(a == null || false); if (a == null && hasA) missing else null',
+        { runtime: geometryRuntime }
+      )
+    ).toEqual([]);
+  });
+
+  it('reuses the outcomes of repeated saved guards within a scope', () => {
+    const aliases = Array.from(
+      { length: 20 },
+      (_, index) => `val guard${index + 1} = guard${index} && guard${index};`
+    ).join(' ');
+    expect(
+      lint(
+        `val a = sketch(1); val b = sketch(2); val guard0 = b != null; ${aliases}
+         if (a != null && guard20) a.id + b.id else null`,
+        { runtime: geometryRuntime }
+      )
+    ).toEqual([]);
+  });
+
+  it('preserves incoming refinements when repeated guards reach many distinct scopes', () => {
+    const aliases = Array.from({ length: 14 }, (_, index) => {
+      const item = `item${index}`;
+      const guard = `guard${index}`;
+      return `val ${item} = sketch(1);
+        val guard${index + 1} = (${item} == null && ${guard}) || (${item} != null && ${guard});`;
+    }).join(' ');
+    const source = `val guard0 = flag; ${aliases}
+      val item = sketch(1); if (item != null && guard14) item.id else null`;
+    expect(
+      lint(source, {
+        runtime: { ...geometryRuntime, globals: { flag: { type: 'boolean' } } },
+      })
+    ).toEqual([]);
+  });
+
+  it('rejects a named method on the null outcome and preserves it on the non-null outcome', () => {
+    const runtime: OpelRuntime = {
+      globals: { item: { $ref: 'Circle' } },
+      schemas: { Circle: { ...shapeSchemas.Circle, nullable: true } },
+      methods: geometryRuntime.methods,
+    };
+    expect(
+      lint('if (item == null) item.circleMethod() else null', { runtime })
+    ).toEqual([
+      expect.objectContaining({
+        severity: 'error',
+        message: expect.stringContaining('Invalid method "circleMethod"'),
+      }),
+    ]);
+    expect(
+      lint('if (item != null) item.circleMethod() else null', { runtime })
+    ).toEqual([]);
+    expect(lint('item.circleMethod()', { runtime })).toEqual([
+      expect.objectContaining({
+        severity: 'warning',
+        message: expect.stringContaining('some receiver variants'),
+      }),
+    ]);
+    const nullOnly = {
+      ...runtime,
+      schemas: { Circle: { type: 'null' } },
+    } as const;
+    expect(lint('item.circleMethod()', { runtime: nullOnly })).toEqual([
+      expect.objectContaining({
+        severity: 'error',
+        message:
+          'Invalid method "circleMethod" on type null. Available methods: none.',
+      }),
+    ]);
+  });
   it('keeps unguarded nullable access warning and clears it in either null-check order', () => {
     const unguarded = 'val item = sketch(1); item.id';
     const warning = diagnosticsWith(
@@ -259,6 +603,147 @@ describe('null-guarded semantic analysis', () => {
 });
 
 describe('discriminator narrowing', () => {
+  it('keeps the saved child shape when a long refinement cannot be replayed', () => {
+    const tags = Array.from({ length: 129 }, (_, index) => `tag${index}`);
+    const keep = {
+      type: 'object',
+      properties: { tag: { const: 'keep' }, radius: { type: 'number' } },
+      required: ['tag', 'radius'],
+    } as const;
+    const circle = {
+      ...shapeSchemas.Circle,
+      properties: {
+        ...shapeSchemas.Circle.properties,
+        payload: {
+          oneOf: [
+            keep,
+            ...tags.map(
+              (tag): OpelSchema => ({
+                type: 'object',
+                properties: { tag: { const: tag }, side: { type: 'number' } },
+                required: ['tag', 'side'],
+                additionalProperties: false,
+              })
+            ),
+          ],
+        },
+      },
+    };
+    const square = {
+      ...shapeSchemas.Square,
+      properties: { ...shapeSchemas.Square.properties, payload: keep },
+    };
+    const runtime: OpelRuntime = {
+      ...geometryRuntime,
+      schemas: { ...shapeSchemas, Circle: circle, Square: square },
+    };
+    const guards = tags.map((tag) => `p.tag != '${tag}'`).join(' && ');
+    const source = `val shape = nonNullShape(); val p = shape.payload;
+      if (${guards} && shape.kind == 'circle') p.radius else null`;
+    const tree = opelLanguage.parser.parse(source);
+    expect(analyzeRuntimeSemantics(tree.topNode, source, { runtime })).toEqual(
+      []
+    );
+  });
+
+  it('preserves which child variants matched on each side of an OR guard', () => {
+    const payload = (tag: string, member: string): OpelSchema => ({
+      type: 'object',
+      properties: { tag: { const: tag }, [member]: { type: 'number' } },
+      required: ['tag', member],
+      additionalProperties: false,
+    });
+    const shape = (kind: string, variants: OpelSchema[]): OpelSchema => ({
+      type: 'object',
+      properties: {
+        kind: { const: kind },
+        payload: { oneOf: variants },
+      },
+      required: ['kind', 'payload'],
+      additionalProperties: false,
+    });
+    const runtime: OpelRuntime = {
+      globals: {
+        shape: {
+          oneOf: [
+            shape('circle', [payload('a', 'radius'), payload('b', 'side')]),
+            shape('square', [payload('b', 'radius'), payload('d', 'side')]),
+          ],
+        },
+      },
+    };
+    const source = `if ((shape.kind == 'circle' && shape.payload.tag == 'a') ||
+        (shape.kind == 'square' && shape.payload.tag == 'b'))
+      shape.payload.radius
+    else null`;
+    expect(lint(source, { runtime })).toEqual([]);
+  });
+
+  it('uses the current receiver when comparing an aliased tag', () => {
+    const source =
+      "val item = nonNullShape(); val kind = item['kind']; if (item.kind == 'circle' && kind != 'circle') missing else null";
+    expect(lint(source, { runtime: geometryRuntime })).toEqual([]);
+  });
+
+  it('refreshes nested tag aliases and saved comparisons after an ancestor narrows', () => {
+    const taggedPayload = (tag: string): OpelSchema => ({
+      type: 'object',
+      properties: { tag: { const: tag } },
+      required: ['tag'],
+      additionalProperties: false,
+    });
+    const runtime: OpelRuntime = {
+      ...geometryRuntime,
+      schemas: {
+        ...shapeSchemas,
+        Circle: {
+          ...shapeSchemas.Circle,
+          required: [...shapeSchemas.Circle.required, 'payload'],
+          properties: {
+            ...shapeSchemas.Circle.properties,
+            payload: taggedPayload('circle details'),
+          },
+        },
+        Square: {
+          ...shapeSchemas.Square,
+          required: [...shapeSchemas.Square.required, 'payload'],
+          properties: {
+            ...shapeSchemas.Square.properties,
+            payload: taggedPayload('square details'),
+          },
+        },
+      },
+    };
+    const unknownPayloadRuntime: OpelRuntime = {
+      ...runtime,
+      schemas: {
+        ...runtime.schemas,
+        Square: {
+          ...shapeSchemas.Square,
+          properties: { ...shapeSchemas.Square.properties, payload: true },
+        },
+      },
+    };
+    for (const configuredRuntime of [runtime, unknownPayloadRuntime]) {
+      for (const [declaration, condition] of [
+        ['val tag = item.payload.tag;', "tag == 'square details'"],
+        ["val isSquare = item.payload.tag == 'square details';", 'isSquare'],
+      ]) {
+        const source = `val item = nonNullShape(); ${declaration}
+          if (item.kind == 'circle' && ${condition}) missing else null`;
+        expect(lint(source, { runtime: configuredRuntime })).toEqual([]);
+      }
+    }
+  });
+
+  it('decodes escaped strings the same way in tag comparisons and literal folding', () => {
+    const guarded = String.raw`val item = nonNullShape(); if (item.kind == 'ci\rcle') item.radius else item.side`;
+    expect(lint(guarded, { runtime: geometryRuntime })).toEqual([]);
+    const folded = String.raw`if ('\n' == 'n') missing else true`;
+    expect(lint(folded)).toEqual([
+      expect.objectContaining({ message: 'Unknown symbol "missing".' }),
+    ]);
+  });
   it('narrows required literal tags in either operand order and with bracket paths', () => {
     const cases = [
       "val item = nonNullShape(); if ('circle' == item['kind']) item.radius else item.side",

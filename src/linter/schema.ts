@@ -40,8 +40,7 @@ export function schemaRootFor(
   return isRecord(schema) ? (SCHEMA_ROOTS.get(schema) ?? fallback) : fallback;
 }
 
-// Flatten oneOf branches while keeping unknown alternatives and branch metadata.
-// Roots and references preserve each branch's schema resolution context.
+// Flatten oneOf branches, deduplicating only when shape and resolution context match.
 export function createUnionSchema(
   schemas: OpelSchema[],
   roots: OpelSchema[] = [],
@@ -50,6 +49,36 @@ export function createUnionSchema(
   const flattened: OpelSchema[] = [];
   const flattenedRoots: OpelSchema[] = [];
   const flattenedReferences: (string[] | undefined)[] = [];
+  const seen = new Map<OpelSchema, Map<OpelSchema, Set<string>>>();
+
+  function addBranch(
+    schema: OpelSchema,
+    root: OpelSchema,
+    references?: string[]
+  ) {
+    if (schema === false) {
+      return;
+    }
+    let rootsForSchema = seen.get(schema);
+    if (!rootsForSchema) {
+      rootsForSchema = new Map();
+      seen.set(schema, rootsForSchema);
+    }
+    let referencesForRoot = rootsForSchema.get(root);
+    if (!referencesForRoot) {
+      referencesForRoot = new Set();
+      rootsForSchema.set(root, referencesForRoot);
+    }
+    const referenceKey = JSON.stringify(references ?? []);
+    if (referencesForRoot.has(referenceKey)) {
+      return;
+    }
+    referencesForRoot.add(referenceKey);
+    flattened.push(schema);
+    flattenedRoots.push(root);
+    flattenedReferences.push(references);
+  }
+
   for (const [index, schema] of schemas.entries()) {
     const fallbackRoot = roots[index] ?? schema;
     const object = schemaObject(schema);
@@ -60,26 +89,23 @@ export function createUnionSchema(
       : undefined;
     if (object && Array.isArray(object.oneOf)) {
       for (const [branchIndex, branch] of object.oneOf.entries()) {
-        if (branch === false) {
-          continue;
-        }
-        flattened.push(branch as OpelSchema);
-        flattenedRoots.push(
-          branchRoots?.[branchIndex] ??
-            schemaRootFor(branch as OpelSchema, fallbackRoot)
-        );
         const referencesForBranch = [
           ...(inheritedReferences ?? []),
           ...(branchReferences?.[branchIndex] ?? []),
         ];
-        flattenedReferences.push(
+        addBranch(
+          branch as OpelSchema,
+          branchRoots?.[branchIndex] ??
+            schemaRootFor(branch as OpelSchema, fallbackRoot),
           referencesForBranch.length > 0 ? referencesForBranch : undefined
         );
       }
-    } else if (schema !== false) {
-      flattened.push(schema);
-      flattenedRoots.push(schemaRootFor(schema, fallbackRoot));
-      flattenedReferences.push(inheritedReferences);
+    } else {
+      addBranch(
+        schema,
+        schemaRootFor(schema, fallbackRoot),
+        inheritedReferences
+      );
     }
   }
   if (flattened.length === 0) {

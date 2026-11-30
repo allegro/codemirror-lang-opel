@@ -203,6 +203,21 @@ if (item != null && item.kind == 'circle') item.radius else null`,
   }),
 };
 
+export const SavedShapeGuard: StoryObj = {
+  name: 'Reuse a saved null guard',
+  ...createEditorStory({
+    doc: `val first = sketch(1);
+val second = sketch(2);
+val hasSecond = second != null;
+
+if (first != null && hasSecond)
+  first.id + second.id
+else
+  null`,
+    runtime: geometryRuntime,
+  }),
+};
+
 export const UnguardedNullableShape: StoryObj = {
   name: 'Warn on unguarded nullable access',
   ...createEditorStory({
@@ -239,6 +254,81 @@ else
     runtime: geometryRuntime,
   }),
 };
+
+export const NestedShapeAlias: StoryObj = {
+  name: 'Narrow a nested alias through its parent',
+  ...createEditorStory({
+    doc: `val dimensions = shape.details.dimensions;
+
+if (shape.kind == 'circle')
+  dimensions.radius
+else
+  dimensions.side`,
+    runtime: {
+      globals: {
+        shape: {
+          oneOf: [shapeWithDimension('circle', 'radius'), shapeWithDimension('square', 'side')],
+        },
+      },
+    },
+  }),
+};
+
+export const CorrelatedShapeGuard: StoryObj = {
+  name: 'Narrow after a correlated OR guard',
+  ...createEditorStory({
+    doc: `val payload = shape.payload;
+
+if ((shape.kind == 'circle' && payload != null) ||
+    (shape.kind == 'square' && payload == null))
+  if (shape.kind == 'circle') payload.radius else null
+else
+  null`,
+    runtime: {
+      globals: {
+        shape: {
+          oneOf: ['circle', 'square'].map<OpelSchema>((kind) => ({
+            type: 'object',
+            properties: {
+              kind: { const: kind },
+              payload: {
+                type: 'object',
+                nullable: true,
+                properties: { radius: { type: 'number' } },
+                required: ['radius'],
+                additionalProperties: false,
+              },
+            },
+            required: ['kind', 'payload'],
+            additionalProperties: false,
+          })),
+        },
+      },
+    },
+  }),
+};
+
+function shapeWithDimension(kind: string, dimension: string): OpelSchema {
+  return {
+    type: 'object',
+    properties: {
+      kind: { const: kind },
+      details: {
+        type: 'object',
+        properties: {
+          dimensions: {
+            type: 'object',
+            properties: { [dimension]: { type: 'number' } },
+            required: [dimension],
+            additionalProperties: false,
+          },
+        },
+        required: ['dimensions'],
+      },
+    },
+    required: ['kind', 'details'],
+  };
+}
 
 const complexSettingsSchema: OpelSchema = {
   type: 'object',

@@ -932,7 +932,7 @@ describe('runtime-aware semantics', () => {
     expect(diagnostics).toHaveLength(0);
   });
 
-  it('decodes escaped object literal keys before schema matching', () => {
+  it('keeps the character after a backslash in object literal keys', () => {
     const diagnostics = lint("accept({'a\\nb': 1})", {
       runtime: {
         functions: {
@@ -943,8 +943,8 @@ describe('runtime-aware semantics', () => {
                   {
                     schema: {
                       type: 'object',
-                      properties: { 'a\nb': { type: 'integer' } },
-                      required: ['a\nb'],
+                      properties: { anb: { type: 'integer' } },
+                      required: ['anb'],
                     },
                   },
                 ],

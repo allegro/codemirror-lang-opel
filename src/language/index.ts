@@ -10,8 +10,10 @@ import {
 } from '@codemirror/language';
 import { autocompletion } from '@codemirror/autocomplete';
 import { opelCompletions } from '../autocomplete';
-import { OPEL_KEYWORDS } from '../syntax/constants';
+import { createRuntimeContext } from '../runtime';
+import type { RuntimeContext } from '../runtime';
 import { OPEL_NODE_NAMES as NODE } from '../syntax/nodes';
+import type { OpelOptions } from '../types';
 
 /// A language provider based on the OPEL
 /// parser, extended with highlighting and indentation information.
@@ -57,19 +59,19 @@ export const opelLanguage = LRLanguage.define({
     },
     // Word characters for OPEL identifiers (includes $ and _)
     wordChars: '$_',
-    // Autocomplete configuration
-    autocomplete: {
-      // Complete keywords
-      keywords: [...OPEL_KEYWORDS],
-    },
   },
 });
 
-/// OPEL language support with autocomplete.
-export function opel() {
+export function createOpelLanguageSupport(runtimeContext: RuntimeContext) {
   return new LanguageSupport(opelLanguage, [
-    autocompletion({
-      override: [opelCompletions()],
-    }),
+    opelLanguage.data.of({ autocomplete: opelCompletions(runtimeContext) }),
+    autocompletion(),
   ]);
+}
+
+/// OPEL language support with autocomplete.
+export function opel(options: OpelOptions = {}) {
+  return createOpelLanguageSupport(
+    createRuntimeContext(options.runtime, options.onRuntimeIssues)
+  );
 }

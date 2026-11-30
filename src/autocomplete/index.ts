@@ -1,15 +1,18 @@
 import { syntaxTree } from '@codemirror/language';
 import type {
+  Completion,
   CompletionContext,
   CompletionResult,
 } from '@codemirror/autocomplete';
+import { visibleBindingsAt } from '../linter/semantics';
+import type { RuntimeContext } from '../runtime';
 import { OPEL_KEYWORD_COMPLETIONS } from '../syntax/constants';
 import { OPEL_NODE_NAMES as NODE } from '../syntax/nodes';
 
 /**
  * Creates an autocomplete extension for OPEL
  */
-export function opelCompletions() {
+export function opelCompletions(runtimeContext: RuntimeContext) {
   return (context: CompletionContext): CompletionResult | null => {
     const word = context.matchBefore(/[\w$]*/);
     if (!word || (word.from === word.to && !context.explicit)) {
@@ -18,23 +21,6 @@ export function opelCompletions() {
 
     const tree = syntaxTree(context.state);
     const nodeBefore = tree.resolveInner(context.pos, -1);
-
-    // Get all declared variables from declarations in the document.
-    const declaredVariables: string[] = [];
-    tree.cursor().iterate((node) => {
-      if (node.name === NODE.VariableName) {
-        const varName = context.state.doc.sliceString(node.from, node.to);
-        if (!declaredVariables.includes(varName)) {
-          declaredVariables.push(varName);
-        }
-      }
-    });
-
-    const variableCompletions = declaredVariables.map((name) => ({
-      label: name,
-      type: 'variable',
-      detail: 'declared variable',
-    }));
 
     // Check context to determine what to suggest
     const parent = nodeBefore.parent;
@@ -61,10 +47,28 @@ export function opelCompletions() {
       };
     }
 
-    // Default: suggest keywords and variables
+    const bindings = visibleBindingsAt(
+      tree,
+      context.state.doc.toString(),
+      context.pos,
+      runtimeContext
+    );
+    const names: Completion[] = [];
+    for (const binding of bindings.values()) {
+      names.push({
+        label: binding.name,
+        type: 'variable',
+        detail: binding.kind === 'val' ? 'declared variable' : binding.kind,
+      });
+    }
+    for (const name of Object.keys(runtimeContext.runtime.globals ?? {})) {
+      if (!bindings.has(name)) {
+        names.push({ label: name, type: 'variable', detail: 'runtime global' });
+      }
+    }
     return {
       from: word.from,
-      options: [...OPEL_KEYWORD_COMPLETIONS, ...variableCompletions],
+      options: [...OPEL_KEYWORD_COMPLETIONS, ...names],
     };
   };
 }

@@ -2,17 +2,20 @@ import { syntaxTree } from '@codemirror/language';
 import { pickedCompletion } from '@codemirror/autocomplete';
 import { EditorSelection } from '@codemirror/state';
 import type { EditorView } from '@codemirror/view';
+import type { SyntaxNode, Tree } from '@lezer/common';
 import type {
   Completion,
   CompletionContext,
   CompletionResult,
 } from '@codemirror/autocomplete';
 import {
-  schemaDescription,
-  schemaDisplayName,
+  completionSchemaDescription,
   visibleBindingsAt,
 } from '../linter/semantics';
-import { resolveSchemaReference } from '../linter/schema';
+import {
+  resolveSchemaReference,
+  withIsolatedSchemaRoots,
+} from '../linter/schema';
 import type { RuntimeContext } from '../runtime';
 import { OPEL_KEYWORD_COMPLETIONS } from '../syntax/constants';
 import { OPEL_NODE_NAMES as NODE } from '../syntax/nodes';
@@ -64,30 +67,42 @@ export function opelCompletions(runtimeContext: RuntimeContext) {
       };
     }
 
-    const bindings = visibleBindingsAt(
-      tree,
-      context.state.doc.toString(),
-      context.pos,
-      runtimeContext
-    );
-    const localCompletions = Array.from(bindings.values(), (binding) =>
-      binding.value.callable
-        ? functionCompletion(binding.name, binding.value.callable, runtime)
-        : {
-            label: binding.name,
-            type: 'variable',
-            detail: binding.kind === 'val' ? 'declared variable' : binding.kind,
-          }
-    );
-    return {
-      from: word.from,
-      options: [
-        ...OPEL_KEYWORD_COMPLETIONS,
-        ...localCompletions,
-        ...runtimeCompletions.filter(({ label }) => !bindings.has(label)),
-      ],
-    };
+    return withIsolatedSchemaRoots(() => {
+      const bindings = visibleBindingsAt(
+        tree,
+        context.state.doc.toString(),
+        context.pos,
+        runtimeContext
+      );
+      const localCompletions = Array.from(bindings.values(), (binding) => {
+        if (binding.value.callable) {
+          return functionCompletion(
+            binding.name,
+            binding.value.callable,
+            runtime
+          );
+        }
+        return variableCompletion(binding.name, {
+          detail: binding.kind === 'val' ? 'declared variable' : binding.kind,
+        });
+      });
+      return {
+        from: word.from,
+        options: [
+          ...OPEL_KEYWORD_COMPLETIONS,
+          ...localCompletions,
+          ...runtimeCompletions.filter(({ label }) => !bindings.has(label)),
+        ],
+      };
+    });
   };
+}
+
+function variableCompletion(
+  label: string,
+  options: Pick<Completion, 'detail' | 'info'>
+): Completion {
+  return { label, type: 'variable', ...options };
 }
 
 function deprecationNotice(deprecated: OpelCallable['deprecated']) {
@@ -106,21 +121,24 @@ function globalCompletion(
 ): Completion {
   let description: string | undefined;
   let deprecated: OpelCallable['deprecated'];
-  resolveSchemaReference(schema, schema, runtime, (current) => {
-    if (typeof current !== 'boolean') {
-      description ??= current.description;
-      deprecated ??= current.deprecated;
-    }
+  // Use this schema's description and deprecation first.
+  // Follow references to fill in either value if it is missing.
+  resolveSchemaReference(schema, schema, runtime, {
+    readOnly: true,
+    visit(current) {
+      if (typeof current !== 'boolean') {
+        description ??= current.description;
+        deprecated ??= current.deprecated;
+      }
+    },
   });
 
-  return {
-    label: name,
-    type: 'variable',
+  return variableCompletion(name, {
     detail: deprecated ? 'Deprecated' : 'runtime global',
     info:
       [description, deprecationNotice(deprecated)].filter(Boolean).join('\n') ||
       undefined,
-  };
+  });
 }
 
 function functionCompletion(
@@ -128,42 +146,76 @@ function functionCompletion(
   callable: OpelCallable,
   runtime: OpelRuntime
 ): Completion {
-  const describe = (schema: OpelSchema) =>
-    schemaDisplayName(schema, runtime) ??
-    schemaDescription(schema, schema, runtime);
-  const signatures = callable.signatures.map((signature) => {
-    const parameters = signature.parameters.map(
-      ({ name, schema, optional }) => {
-        const type = describe(schema);
-        if (typeof name === 'string' && name) {
-          return `${name}${optional ? '?' : ''}: ${type}`;
-        }
-        return optional ? `[${type}]` : type;
-      }
-    );
-    const text = `${name}(${parameters.join(', ')}): ${describe(signature.returns)}`;
-    const notice = deprecationNotice(signature.deprecated);
-    return notice ? `${text} (${notice})` : text;
-  });
   const deprecated =
     callable.deprecated ||
     (callable.signatures.length > 0 &&
       callable.signatures.every((signature) => signature.deprecated));
 
+  let info: string | undefined;
   return {
     label: name,
     type: 'function',
     detail: deprecated ? 'Deprecated' : undefined,
-    info:
-      [
-        ...signatures,
+    get info() {
+      info ??= [
+        ...callable.signatures.map((signature) => {
+          const parameters = signature.parameters.map(
+            ({ name, schema, optional }) => {
+              const type = completionSchemaDescription(schema, runtime);
+              if (typeof name === 'string' && name) {
+                return `${name}${optional ? '?' : ''}: ${type}`;
+              }
+              return optional ? `[${type}]` : type;
+            }
+          );
+          const text = `${name}(${parameters.join(', ')}): ${completionSchemaDescription(signature.returns, runtime, signature)}`;
+          const notice = deprecationNotice(signature.deprecated);
+          return notice ? `${text} (${notice})` : text;
+        }),
         callable.description,
         deprecationNotice(callable.deprecated),
       ]
         .filter(Boolean)
-        .join('\n') || undefined,
+        .join('\n');
+      return info || undefined;
+    },
     apply: insertFunctionCall,
   };
+}
+
+function canInsertCall(source: string, tree: Tree, position: number) {
+  let node: SyntaxNode | null = tree.resolveInner(position, -1);
+  for (; node; node = node.parent) {
+    if (
+      node.name === NODE.StringLiteral ||
+      node.name === NODE.VariableName ||
+      node.name === NODE.LambdaParams ||
+      (node.name === NODE.Declaration &&
+        position < (node.getChild(NODE.Assign)?.to ?? Infinity))
+    ) {
+      return false;
+    }
+  }
+
+  // The parser recovers an unfinished string as an expression after the quote.
+  let quote: string | undefined;
+  for (let i = 0; i < position; i++) {
+    const character = source[i];
+    if (quote) {
+      if (character === '\\') {
+        i++;
+      } else if (
+        character === quote ||
+        character === '\n' ||
+        character === '\r'
+      ) {
+        quote = undefined;
+      }
+    } else if (character === "'" || character === '"') {
+      quote = character;
+    }
+  }
+  return quote === undefined;
 }
 
 function insertFunctionCall(
@@ -173,6 +225,8 @@ function insertFunctionCall(
   to: number
 ) {
   const { state } = view;
+  const tree = syntaxTree(state);
+  const source = state.doc.toString();
   const { main } = state.selection;
   const prefix = state.sliceDoc(from, to);
   const changes = state.changeByRange((range) => {
@@ -190,11 +244,13 @@ function insertFunctionCall(
     const tail = /^([\w$]*)(\s*\()?/.exec(state.sliceDoc(end));
     const trailingName = tail?.[1] ?? '';
     const opening = tail?.[2];
-    const insert = opening ? completion.label : `${completion.label}()`;
+    const call = canInsertCall(source, tree, end);
+    const insert =
+      call && !opening ? `${completion.label}()` : completion.label;
     return {
       changes: { from: start, to: end + trailingName.length, insert },
       range: EditorSelection.cursor(
-        start + completion.label.length + (opening?.length ?? 1)
+        start + completion.label.length + (call ? (opening?.length ?? 1) : 0)
       ),
     };
   });

@@ -294,6 +294,9 @@ export function visibleBindingsAt(
       }
     }
   }
+  for (const [name, binding] of env) {
+    env.set(name, { ...binding, value: valueInScope(env, binding.value, ctx) });
+  }
   return env;
 }
 
@@ -322,16 +325,19 @@ function bindDeclarations(
   const declarations = body.getChild(NODE.Declarations);
   if (declarations) {
     for (const declaration of declarations.getChildren(NODE.Declaration)) {
+      const expression = declaration.getChild(NODE.Expression);
       if (
         position !== undefined &&
-        (declaration.to > position || !declaration.getChild(NODE.Semicolon))
+        (declaration.to > position ||
+          (declaration.to === position &&
+            !declaration.getChild(NODE.Semicolon) &&
+            (!expression || expression.to === position)))
       ) {
         break;
       }
       const nameNode = declaration
         .getChild(NODE.VariableName)
         ?.getChild(NODE.Identifier);
-      const expression = declaration.getChild(NODE.Expression);
       let value = expression
         ? analyzeExpression(expression, env, ctx)
         : { schema: ANY_VALUE_SCHEMA };
@@ -2356,15 +2362,18 @@ function addDiagnostic(
 }
 
 function quoted(value: unknown): string {
+  if (value !== null && typeof value === 'object') {
+    return valueType(value);
+  }
   return typeof value === 'string' ? JSON.stringify(value) : String(value);
 }
 
-// Diagnostic descriptions are presentation only, not a schema normalization step.
-function schemaDescription(
+// Format a schema for display, keeping cycle detection local to each path.
+export function schemaDescription(
   schema: OpelSchema,
   root: OpelSchema,
   runtime: OpelRuntime,
-  seen = new Set<OpelSchema>()
+  seen: ReadonlySet<OpelSchema> = new Set()
 ): string {
   if (schema === true) {
     return 'unknown';
@@ -2375,23 +2384,29 @@ function schemaDescription(
   if (seen.has(schema)) {
     return 'recursive type';
   }
-  seen.add(schema);
+  const nextSeen = new Set(seen).add(schema);
 
   const branches = resolveSchemaVariants(schema, root, runtime);
   if (branches.length > 1) {
     return branches
       .map((branch) =>
-        schemaDescription(branch.schema, branch.root, runtime, seen)
+        schemaDescription(branch.schema, branch.root, runtime, nextSeen)
       )
       .join(' | ');
   }
 
-  const resolved = branches[0];
+  const [resolved] = branches;
+  if (!resolved) {
+    return 'never';
+  }
   if (resolved.schema === true) {
     return 'unknown';
   }
   if (resolved.schema === false) {
     return 'never';
+  }
+  if (seen.has(resolved.schema)) {
+    return 'recursive type';
   }
   const object = schemaObject(resolved.schema);
   if (!object) {
@@ -2412,14 +2427,17 @@ function schemaDescription(
   if (object.nullable) {
     typeNames.push('null');
   }
+  nextSeen.add(resolved.schema);
   if (typeNames.length === 1 && typeNames[0] === 'array') {
-    const item = object.items
-      ? schemaDescription(
-          object.items as OpelSchema,
-          object.items as OpelSchema,
-          runtime
-        )
-      : 'unknown';
+    const item =
+      object.items !== undefined
+        ? schemaDescription(
+            object.items as OpelSchema,
+            resolved.root,
+            runtime,
+            nextSeen
+          )
+        : 'unknown';
     return `${item}[]`;
   }
   if (typeNames.length > 0 && !typeNames.includes('object')) {
@@ -2437,7 +2455,7 @@ function schemaDescription(
   const propertyText = Object.entries(properties)
     .map(
       ([name, value]) =>
-        `${name}${required.has(name) ? '' : '?'}: ${schemaDescription(value as OpelSchema, value as OpelSchema, runtime)}`
+        `${name}${required.has(name) ? '' : '?'}: ${schemaDescription(value as OpelSchema, resolved.root, runtime, nextSeen)}`
     )
     .join('; ');
   if (
@@ -2541,7 +2559,7 @@ function availableProperties(
   return [...names].sort();
 }
 
-function schemaDisplayName(
+export function schemaDisplayName(
   schema: OpelSchema,
   runtime: OpelRuntime
 ): string | undefined {

@@ -53,6 +53,8 @@ type StablePath = { root: string; segments: string[] };
 type Value = SchemaValue & {
   callable?: OpelCallable;
   error?: boolean;
+  // Guards also need null results that fall outside the inferred read type.
+  mayReadNull?: boolean;
   path?: StablePath;
   propertyPath?: { parent: Value; name: string };
   condition?: {
@@ -62,7 +64,11 @@ type Value = SchemaValue & {
   numericText?: string;
 };
 
-type NarrowedSchema = { schema: OpelSchema; root: OpelSchema };
+type NarrowedSchema = {
+  schema: OpelSchema;
+  root: OpelSchema;
+  mayReadNull?: boolean;
+};
 type ReplayBudget = { remaining: number };
 const UNREFINED_PROPERTY = Symbol('unrefined property');
 type ReplayResult = NarrowedSchema | typeof UNREFINED_PROPERTY | undefined;
@@ -143,6 +149,23 @@ function stablePathKey(path: StablePath): string {
 // Derived values resolve local references against the document that introduced them.
 function schemaRootForValue(value: Value): OpelSchema {
   return value.root ?? value.schema;
+}
+
+function narrowingSchema(value: Value): NarrowedSchema {
+  return {
+    schema: value.schema,
+    root: schemaRootForValue(value),
+    mayReadNull: value.mayReadNull,
+  };
+}
+
+function withNarrowedSchema(value: Value, narrowed: NarrowedSchema): Value {
+  return {
+    ...value,
+    ...narrowingSchema(narrowed),
+    callable:
+      narrowed.schema === NULL_VALUE_SCHEMA ? undefined : value.callable,
+  };
 }
 
 type SemanticContext = {
@@ -414,6 +437,7 @@ function analyzeConditional(
             values.map((value) => value.schema),
             values.map(schemaRootForValue)
           ),
+          mayReadNull: values.some((value) => value.mayReadNull),
         };
   }
   return analyzeOperators(node, env, ctx);
@@ -422,8 +446,14 @@ function analyzeConditional(
 type Narrowing = NarrowedSchema & { possible: boolean };
 type NarrowingFilter = (value: Value) => Narrowing;
 
-function sameSchema(left: NarrowedSchema, right: NarrowedSchema): boolean {
+function isSameSchema(left: NarrowedSchema, right: NarrowedSchema): boolean {
   return left.schema === right.schema && left.root === right.root;
+}
+
+function isSameNarrowing(left: NarrowedSchema, right: NarrowedSchema): boolean {
+  return (
+    isSameSchema(left, right) && !!left.mayReadNull === !!right.mayReadNull
+  );
 }
 
 // Reproject a retained route only if the current parent has a subset of the
@@ -433,6 +463,9 @@ function isSchemaSubset(
   original: NarrowedSchema,
   runtime: OpelRuntime
 ): boolean {
+  if (value.mayReadNull && !original.mayReadNull) {
+    return false;
+  }
   const candidates = resolveSchemaVariants(
     value.schema,
     schemaRootForValue(value),
@@ -447,7 +480,7 @@ function isSchemaSubset(
     const references = candidate.references ?? [];
     return alternatives.some(
       (alternative) =>
-        sameSchema(candidate, alternative) &&
+        isSameSchema(candidate, alternative) &&
         references.length === (alternative.references?.length ?? 0) &&
         references.every(
           (reference, index) => reference === alternative.references?.[index]
@@ -463,6 +496,7 @@ function unionOfNarrowings(values: NarrowedSchema[]): NarrowedSchema {
       values.map((value) => value.root)
     ),
     root: values[0].root,
+    mayReadNull: values.some((value) => value.mayReadNull),
   };
 }
 
@@ -568,7 +602,8 @@ function joinPropertyRoutes(
   const sameParent =
     parent !== undefined &&
     routes.every(
-      ({ property }) => property?.parent && sameSchema(parent, property.parent)
+      ({ property }) =>
+        property?.parent && isSameNarrowing(parent, property.parent)
     );
   // Keep child facts associated with their original parent. Replay uses a
   // fresh projection only when it fits that route's original schema.
@@ -614,16 +649,9 @@ function joinPropertyRoutes(
         if (
           result === UNREFINED_PROPERTY &&
           projected !== value &&
-          isSchemaSubset(
-            projected,
-            { schema: value.schema, root: schemaRootForValue(value) },
-            ctx.runtime
-          )
+          isSchemaSubset(projected, narrowingSchema(value), ctx.runtime)
         ) {
-          return {
-            schema: projected.schema,
-            root: schemaRootForValue(projected),
-          };
+          return narrowingSchema(projected);
         }
         return result;
       }),
@@ -751,42 +779,48 @@ function filterNull(
   wantNull: boolean,
   ctx: SemanticContext
 ): Narrowing {
+  if (wantNull && value.mayReadNull) {
+    return {
+      schema: NULL_VALUE_SCHEMA,
+      root: NULL_VALUE_SCHEMA,
+      possible: true,
+    };
+  }
   return narrowVariants(value, ctx, (variant) => {
     const types = getSchemaTypes(variant.schema, variant.root, ctx.runtime);
     if (types.length === 0) {
       return variant;
     }
-    const hasNull = types.includes('null');
     if (wantNull) {
-      return hasNull
+      return types.includes('null')
         ? { schema: NULL_VALUE_SCHEMA, root: NULL_VALUE_SCHEMA }
         : undefined;
     }
-    const nonNullTypes = types.filter((type) => type !== 'null');
-    if (nonNullTypes.length === 0) {
-      return undefined;
-    }
-    if (!hasNull) {
-      return variant;
-    }
-    const object = schemaObject(variant.schema);
-    if (!object) {
-      return variant;
-    }
-    const narrowed = { ...object };
-    delete narrowed.nullable;
-    if (object.type !== undefined) {
-      narrowed.type = nonNullTypes as OpelPrimitive[];
-    }
-    if (Array.isArray(object.enum)) {
-      narrowed.enum = object.enum.filter((item) => item !== null);
-    }
-    return {
-      schema: narrowed as OpelSchema,
-      root: variant.root,
-      references: variant.references,
-    };
+    return withoutNull(variant, types);
   });
+}
+
+function withoutNull(
+  variant: SchemaResolution,
+  types: string[]
+): SchemaResolution | undefined {
+  const object = schemaObject(variant.schema);
+  if (!object || !types.includes('null')) {
+    return variant;
+  }
+  const nonNullTypes = types.filter((type) => type !== 'null');
+  if (nonNullTypes.length === 0) {
+    return undefined;
+  }
+  const narrowed = { ...object };
+  delete narrowed.nullable;
+  if (object.type !== undefined) {
+    narrowed.type = nonNullTypes as OpelPrimitive[];
+  }
+  if (Array.isArray(object.enum)) {
+    narrowed.enum = object.enum.filter((item) => item !== null);
+  }
+  return { ...variant, schema: narrowed as OpelSchema };
 }
 
 // OPEL compares parsed BigDecimals with scale-sensitive equals.
@@ -830,12 +864,15 @@ function scalarComparison(
     const right = decimalLiteralParts(otherNumericText);
     return left.scale === right.scale && left.unscaled === right.unscaled;
   }
-  const candidateType = valueType(candidate);
-  const otherType = valueType(other);
-  if (candidateType !== otherType) {
-    return undefined;
+  if (
+    (typeof candidate === 'string' && typeof other === 'string') ||
+    (typeof candidate === 'boolean' && typeof other === 'boolean')
+  ) {
+    return candidate === other;
   }
-  return literalEqual(candidate, other);
+  // Leave collection equality unknown. OPEL distinguishes nested decimals
+  // by scale and compares maps by their entries regardless of key order.
+  return undefined;
 }
 
 function schemaScalarValues(object: Record<string, unknown>): unknown[] | null {
@@ -894,10 +931,15 @@ function filterDiscriminator(
   wantEqual: boolean,
   ctx: SemanticContext
 ): Narrowing {
-  return narrowVariants(value, ctx, (variant) => {
+  const narrowed = narrowVariants(value, ctx, (variant) => {
     const object = schemaObject(variant.schema);
     if (!object) {
       return variant;
+    }
+    const types = getSchemaTypes(variant.schema, variant.root, ctx.runtime);
+    const canBeNull = types.includes('null');
+    if (canBeNull && types.length === 1) {
+      return wantEqual ? undefined : variant;
     }
     const properties = isRecord(object.properties) ? object.properties : {};
     const hasProperty = Object.prototype.hasOwnProperty.call(
@@ -923,10 +965,9 @@ function filterDiscriminator(
         : propertySchemas.length > 1
           ? combineSchemaValues(propertySchemas, variant.root, ctx.runtime)
           : undefined;
-    const required = Array.isArray(object.required)
-      ? object.required.includes(property)
-      : false;
-    let possibilities =
+    const required =
+      Array.isArray(object.required) && object.required.includes(property);
+    const possibilities =
       propertySchema !== undefined
         ? propertyComparisonPossibilities(
             propertySchema,
@@ -935,12 +976,22 @@ function filterDiscriminator(
             ctx
           )
         : { equal: true, unequal: true };
-    if (!required) {
-      possibilities = { ...possibilities, unequal: true };
+    if (wantEqual) {
+      return possibilities.equal ? withoutNull(variant, types) : undefined;
     }
-    const possible = wantEqual ? possibilities.equal : possibilities.unequal;
-    return possible ? variant : undefined;
+    if (!required || possibilities.unequal) {
+      return variant;
+    }
+    return canBeNull
+      ? { schema: NULL_VALUE_SCHEMA, root: NULL_VALUE_SCHEMA }
+      : undefined;
   });
+  if (!wantEqual && value.mayReadNull) {
+    return narrowed.possible
+      ? { ...narrowed, mayReadNull: true }
+      : { schema: NULL_VALUE_SCHEMA, root: NULL_VALUE_SCHEMA, possible: true };
+  }
+  return narrowed;
 }
 
 function narrowingsForValue(
@@ -954,8 +1005,7 @@ function narrowingsForValue(
   if (
     !value.path ||
     !narrowing.possible ||
-    (value.schema === narrowing.schema &&
-      schemaRootForValue(value) === narrowing.root)
+    isSameNarrowing(narrowingSchema(value), narrowing)
   ) {
     return current;
   }
@@ -964,7 +1014,7 @@ function narrowingsForValue(
   const previous = current.get(key);
   const priorRefinement = previous?.property;
   const priorRecheck = previous?.recheck;
-  const snapshot = { schema: narrowing.schema, root: narrowing.root };
+  const snapshot = narrowingSchema(narrowing);
   const entry: NarrowedValue = {
     ...snapshot,
     path: value.path,
@@ -977,10 +1027,7 @@ function narrowingsForValue(
     },
   };
   if (parent && (!previous || priorRefinement)) {
-    const parentSchema = {
-      schema: parent.schema,
-      root: schemaRootForValue(parent),
-    };
+    const parentSchema = narrowingSchema(parent);
     entry.property = {
       parent:
         priorRefinement && !priorRefinement.parent ? undefined : parentSchema,
@@ -1020,7 +1067,9 @@ function applyFilterAfterReplay(
   if (prior === undefined) {
     return undefined;
   }
-  return filter(prior === UNREFINED_PROPERTY ? value : { ...value, ...prior });
+  return filter(
+    prior === UNREFINED_PROPERTY ? value : withNarrowedSchema(value, prior)
+  );
 }
 
 // Keep the guards that proved this route's parent and ancestor schemas.
@@ -1072,16 +1121,7 @@ function checkAncestors(
       );
       // Keep restrictions already present in the current scope. A raw read
       // through the narrowed ancestor can lack those property restrictions.
-      if (
-        isSchemaSubset(
-          projected,
-          {
-            schema: ancestor.schema,
-            root: schemaRootForValue(ancestor),
-          },
-          ctx.runtime
-        )
-      ) {
+      if (isSchemaSubset(projected, narrowingSchema(ancestor), ctx.runtime)) {
         ancestor = projected;
       }
     }
@@ -1095,13 +1135,8 @@ function checkAncestors(
         if (result.schema === NO_VALUES_SCHEMA) {
           return false;
         }
-        if (
-          !sameSchema(result, {
-            schema: ancestor.schema,
-            root: schemaRootForValue(ancestor),
-          })
-        ) {
-          ancestor = { ...ancestor, ...result };
+        if (!isSameNarrowing(result, narrowingSchema(ancestor))) {
+          ancestor = withNarrowedSchema(ancestor, result);
         }
       }
     }
@@ -1385,6 +1420,7 @@ function analyzePostfixExpression(
             value = {
               schema: itemSchema,
               root: itemValues[0]?.root ?? receiverRoot,
+              mayReadNull: value.mayReadNull || receiverTypes.includes('null'),
             };
           }
         } else if (
@@ -1409,6 +1445,7 @@ function analyzePostfixExpression(
             `Dynamic property access is discouraged on closed object type ${schemaDescription(value.schema, schemaRootForValue(value), ctx.runtime)}; use a known property name.`,
             ctx.diagnostics
           );
+          value = { schema: ANY_VALUE_SCHEMA };
         } else if (isImpossibleValue(value, ctx)) {
           value = { schema: NO_VALUES_SCHEMA, root: receiverRoot };
         } else {
@@ -2803,6 +2840,7 @@ function resolvePropertyAccess(
   const supports: Value[] = [];
   let hasExplicitSupport = false;
   let hasUnknownVariant = false;
+  let mayReadNull = !!receiver.mayReadNull;
   let unsupported = 0;
   const receiverRoot = schemaRootForValue(receiver);
   const variants = resolveSchemaVariants(
@@ -2820,6 +2858,9 @@ function resolvePropertyAccess(
       continue;
     }
     const types = getSchemaTypes(variant, resolution.root, ctx.runtime);
+    if (types.includes('null')) {
+      mayReadNull = true;
+    }
     if (types.some((type) => type !== 'object' && type !== 'never')) {
       unsupported++;
     }
@@ -2830,6 +2871,10 @@ function resolvePropertyAccess(
     if (!object) {
       unsupported++;
       continue;
+    }
+    // OPEL field access returns null when the key is absent.
+    if (!Array.isArray(object.required) || !object.required.includes(name)) {
+      mayReadNull = true;
     }
     const properties = isRecord(object.properties) ? object.properties : {};
     const hasProperty = Object.prototype.hasOwnProperty.call(properties, name);
@@ -2915,6 +2960,7 @@ function resolvePropertyAccess(
         supports.map((value) => schemaRootForValue(value))
       ),
       root: supports[0]?.root ?? receiverRoot,
+      mayReadNull,
       ...(callable ? { callable } : {}),
     },
     stableName,
@@ -2953,16 +2999,13 @@ function applyPathNarrowing(env: Environment, value: Value): Value {
   const parent = value.propertyPath?.parent;
   const property = narrowing.property;
   // Unrefined routes contribute the current projection when they may still run.
-  const projected = { schema: value.schema, root: schemaRootForValue(value) };
+  const projected = narrowingSchema(value);
   const replayed =
     parent &&
     property &&
     (property.dependsOnHigherAncestors ||
       !property.parent ||
-      !sameSchema(property.parent, {
-        schema: parent.schema,
-        root: schemaRootForValue(parent),
-      }))
+      !isSameNarrowing(property.parent, narrowingSchema(parent)))
       ? replayNarrowing(property.replay, value, {
           remaining: MAX_PROPERTY_REFINEMENT_STEPS,
         })
@@ -2971,13 +3014,9 @@ function applyPathNarrowing(env: Environment, value: Value): Value {
     replayed === UNREFINED_PROPERTY
       ? projected
       : (replayed ?? (narrowing.conditional ? projected : narrowing));
-  if (
-    value.schema !== result.schema ||
-    schemaRootForValue(value) !== result.root
-  ) {
-    return { ...value, schema: result.schema, root: result.root };
-  }
-  return value;
+  return isSameNarrowing(projected, result)
+    ? value
+    : withNarrowedSchema(value, result);
 }
 
 // Aliases keep their original path. Recompute a property if an ancestor changed.

@@ -581,6 +581,141 @@ describe('null-guarded semantic analysis', () => {
     ).toHaveLength(1);
   });
 
+  const requiredTag: OpelSchema = {
+    type: 'object',
+    properties: { tag: { type: 'string' } },
+    required: ['tag'],
+    additionalProperties: false,
+  };
+
+  it.each<[string, OpelSchema]>([
+    ['an optional field', { ...requiredTag, required: [] }],
+    ['a nullable receiver', { ...requiredTag, nullable: true }],
+    [
+      'an explicit null receiver variant',
+      { oneOf: [requiredTag, { type: 'null' }] },
+    ],
+    [
+      'a receiver variant without the field',
+      { oneOf: [requiredTag, { type: 'object', additionalProperties: false }] },
+    ],
+    [
+      'a typed additional property',
+      { type: 'object', additionalProperties: { type: 'string' } },
+    ],
+  ])('checks both null guard outcomes for %s', (_label, item) => {
+    const runtime: OpelRuntime = { globals: { item } };
+    for (const access of ['item.tag', "item['tag']"]) {
+      const source = `if (${access} == null) missingNull else missingNonNull`;
+      expect(diagnosticsWith('Unknown symbol', source, runtime)).toEqual([
+        expect.objectContaining({ message: 'Unknown symbol "missingNull".' }),
+        expect.objectContaining({
+          message: 'Unknown symbol "missingNonNull".',
+        }),
+      ]);
+    }
+  });
+
+  it('still skips the null branch for a required field on a non-null receiver', () => {
+    const runtime: OpelRuntime = { globals: { item: requiredTag } };
+    expect(
+      lint('if (item.tag == null) missing else true', { runtime })
+    ).toEqual([]);
+  });
+
+  it('keeps the null outcome when indexing a nullable or optional list', () => {
+    const list = { type: 'array', items: { type: 'string' } } as const;
+    const runtime: OpelRuntime = {
+      globals: {
+        items: { ...list, nullable: true },
+        item: { type: 'object', properties: { list } },
+      },
+    };
+    for (const access of ['items[0]', 'item.list[0]']) {
+      expect(
+        diagnosticsWith(
+          'Unknown symbol',
+          `if (${access} == null) missing else true`,
+          runtime
+        )
+      ).toEqual([
+        expect.objectContaining({ message: 'Unknown symbol "missing".' }),
+      ]);
+    }
+  });
+
+  it('keeps the dynamic-key warning and both null guard outcomes', () => {
+    const runtime: OpelRuntime = {
+      globals: {
+        item: { ...requiredTag, required: [] },
+        key: { type: 'string' },
+      },
+    };
+    expect(
+      lint('if (item[key] == null) missingNull else missingNonNull', {
+        runtime,
+      })
+    ).toEqual([
+      expect.objectContaining({
+        severity: 'warning',
+        message: expect.stringContaining(
+          'Dynamic property access is discouraged'
+        ),
+      }),
+      expect.objectContaining({ message: 'Unknown symbol "missingNull".' }),
+      expect.objectContaining({ message: 'Unknown symbol "missingNonNull".' }),
+    ]);
+  });
+
+  it('removes absence from an optional property after a saved null guard', () => {
+    const runtime: OpelRuntime = {
+      globals: {
+        item: {
+          type: 'object',
+          properties: {
+            detail: {
+              type: 'object',
+              properties: { id: { type: 'string' } },
+              required: ['id'],
+              additionalProperties: false,
+            },
+          },
+          additionalProperties: false,
+        },
+      },
+    };
+    const source = `val detail = item.detail; val present = detail != null;
+      if (present) (if (item.detail == null) unreachable else detail.id) else missing`;
+    expect(lint(source, { runtime })).toEqual([
+      expect.objectContaining({ message: 'Unknown symbol "missing".' }),
+    ]);
+  });
+
+  it('only treats an optional function property as callable when present', () => {
+    const runtime: OpelRuntime = {
+      globals: {
+        item: {
+          type: 'object',
+          properties: {
+            run: {
+              type: 'object',
+              callable: { signatures: [{ parameters: [], returns: true }] },
+            },
+          },
+        },
+      },
+    };
+    const source = 'val run = item.run; if (run == null) run() else run()';
+    const diagnostics = lint(source, { runtime });
+    expect(diagnostics).toEqual([
+      expect.objectContaining({
+        severity: 'error',
+        message: expect.stringContaining('is not callable'),
+      }),
+    ]);
+    expect(diagnostics[0].from).toBeLessThan(source.indexOf('else'));
+  });
+
   it('does not use a true-only fact after a conditional or in the opposite branch', () => {
     const after =
       'val item = sketch(1); val guarded = if (item != null) item.id else null; item.id';
@@ -603,6 +738,30 @@ describe('null-guarded semantic analysis', () => {
 });
 
 describe('discriminator narrowing', () => {
+  const taggedItem: OpelSchema = {
+    type: 'object',
+    properties: { tag: { type: 'string', const: 'x' } },
+    required: ['tag'],
+    additionalProperties: false,
+  };
+
+  it.each<[string, OpelSchema]>([
+    ['nullable', { ...taggedItem, nullable: true }],
+    ['type array', { ...taggedItem, type: ['object', 'null'] }],
+    ['union', { oneOf: [taggedItem, { type: 'null' }] }],
+  ])(
+    'handles null receivers for a discriminator on a %s schema',
+    (_label, item) => {
+      const runtime: OpelRuntime = { globals: { item } };
+      const source = `if (item.tag == 'x')
+      (if (item == null) unreachableEqual else true)
+      else (if (item != null) unreachableUnequal else missing)`;
+      expect(diagnosticsWith('Unknown symbol', source, runtime)).toEqual([
+        expect.objectContaining({ message: 'Unknown symbol "missing".' }),
+      ]);
+    }
+  );
+
   it('keeps the saved child shape when a long refinement cannot be replayed', () => {
     const tags = Array.from({ length: 129 }, (_, index) => `tag${index}`);
     const keep = {
@@ -1026,5 +1185,18 @@ describe('numeric equality guards', () => {
   it('respects OPEL BigDecimal scale when folding numeric literal comparisons', () => {
     expect(lint('if (1.0 == 1) missingNumericBranch else true')).toEqual([]);
     expect(lint('if (1.0 == 1.0) true else missingNumericBranch')).toEqual([]);
+  });
+});
+
+describe('collection equality guards', () => {
+  it.each([
+    'if ([1.0] == [1]) true else missing',
+    'if ([1.0] != [1]) missing else true',
+    "if ({'a': 1, 'b': 2} == {'b': 2, 'a': 1}) missing else true",
+    "if ({'a': 1, 'b': 2} != {'b': 2, 'a': 1}) true else missing",
+  ])('keeps the branch with the unknown symbol reachable in %s', (source) => {
+    expect(lint(source)).toEqual([
+      expect.objectContaining({ message: 'Unknown symbol "missing".' }),
+    ]);
   });
 });

@@ -55,7 +55,7 @@ type StablePath = { root: string; segments: string[] };
 type Value = SchemaValue & {
   callable?: OpelCallable;
   error?: boolean;
-  // Guards also need null results that fall outside the inferred read type.
+  // A read can produce null outside its inferred schema, such as for an absent key.
   mayReadNull?: boolean;
   path?: StablePath;
   propertyPath?: { parent: Value; name: string };
@@ -2991,10 +2991,14 @@ function analyzeMethodCall(
   if (receiver.error) {
     return { schema: ANY_VALUE_SCHEMA };
   }
-  if (isImpossibleValue(receiver, ctx)) {
+  const impossible = isImpossibleValue(receiver, ctx);
+  if (impossible && !receiver.mayReadNull) {
     return { schema: NO_VALUES_SCHEMA, root: schemaRootForValue(receiver) };
   }
-  const alternatives = resolveMethods(receiver, name, ctx);
+  const dispatchReceiver = impossible
+    ? { schema: NULL_VALUE_SCHEMA }
+    : receiver;
+  const alternatives = resolveMethods(dispatchReceiver, name, ctx);
   if (alternatives.length === 0) {
     return { schema: ANY_VALUE_SCHEMA };
   }
@@ -3022,17 +3026,17 @@ function analyzeMethodCall(
     }
     const description =
       alternatives.length === 1
-        ? `type ${valueDescription(receiver, ctx)}`
+        ? `type ${valueDescription(dispatchReceiver, ctx)}`
         : 'every receiver variant';
     addDiagnostic(
       node,
       'error',
-      `Invalid method "${name}" on ${description}. Available methods: ${formatNames(availableMethods(receiver, ctx))}.`,
+      `Invalid method "${name}" on ${description}. Available methods: ${formatNames(availableMethods(dispatchReceiver, ctx))}.`,
       ctx.diagnostics
     );
     return { schema: ANY_VALUE_SCHEMA, error: true };
   }
-  if (supported.length < alternatives.length) {
+  if (receiver.mayReadNull || supported.length < alternatives.length) {
     addDiagnostic(
       node,
       'warning',
@@ -3087,7 +3091,7 @@ function resolvePropertyAccess(
   ctx: SemanticContext,
   stableName?: string
 ): Value {
-  if (receiver.error || receiver.schema === true) {
+  if (receiver.error || (receiver.schema === true && !receiver.mayReadNull)) {
     return withPropertyPath(
       receiver,
       { schema: ANY_VALUE_SCHEMA },
@@ -3095,7 +3099,7 @@ function resolvePropertyAccess(
       env
     );
   }
-  if (isImpossibleValue(receiver, ctx)) {
+  if (!receiver.mayReadNull && isImpossibleValue(receiver, ctx)) {
     return withPropertyPath(
       receiver,
       { schema: NO_VALUES_SCHEMA, root: schemaRootForValue(receiver) },
@@ -3195,15 +3199,11 @@ function resolvePropertyAccess(
     const schema = additionalSchema ?? ANY_VALUE_SCHEMA;
     supports.push({ schema, root: schemaRootFor(schema, resolution.root) });
   }
-  if (hasUnknownVariant) {
-    return withPropertyPath(
-      receiver,
-      { schema: ANY_VALUE_SCHEMA },
-      stableName,
-      env
-    );
-  }
-  if (node && unsupported > 0) {
+  let error = false;
+  if (
+    node &&
+    (receiver.mayReadNull || (!hasUnknownVariant && unsupported > 0))
+  ) {
     const schemaName = schemaDisplayName(receiver.schema, ctx.runtime);
     const properties = availableProperties(
       receiver.schema,
@@ -3211,14 +3211,25 @@ function resolvePropertyAccess(
       schemaRootForValue(receiver)
     );
     const propertyHint = formatPropertyHint(name, properties);
-    const message = hasExplicitSupport
-      ? `Property "${name}" is only defined for some variants${schemaName ? ` of schema "${schemaName}"` : ''}.`
-      : `Property "${name}" is not defined${schemaName ? ` in schema "${schemaName}"` : ''}.`;
+    const hasPossibleSupport = hasUnknownVariant || supports.length > 0;
+    error = !hasPossibleSupport;
+    const message =
+      hasExplicitSupport || (receiver.mayReadNull && hasPossibleSupport)
+        ? `Property "${name}" is only defined for some variants${schemaName ? ` of schema "${schemaName}"` : ''}.`
+        : `Property "${name}" is not defined${schemaName ? ` in schema "${schemaName}"` : ''}.`;
     addDiagnostic(
       node,
-      supports.length === 0 ? 'error' : 'warning',
+      error ? 'error' : 'warning',
       `${message} ${propertyHint}`,
       ctx.diagnostics
+    );
+  }
+  if (hasUnknownVariant) {
+    return withPropertyPath(
+      receiver,
+      { schema: ANY_VALUE_SCHEMA, mayReadNull: receiver.mayReadNull },
+      stableName,
+      env
     );
   }
   const callable = supports.length === 1 ? supports[0].callable : undefined;
@@ -3230,7 +3241,8 @@ function resolvePropertyAccess(
         supports.map((value) => schemaRootForValue(value))
       ),
       root: supports[0]?.root ?? receiverRoot,
-      mayReadNull,
+      mayReadNull: !error && mayReadNull,
+      error,
       ...(callable ? { callable } : {}),
     },
     stableName,
@@ -3300,16 +3312,20 @@ function valueInScope(
     return applyPathNarrowing(env, value);
   }
   const parent = valueInScope(env, property.parent, ctx);
-  return parent === property.parent
-    ? applyPathNarrowing(env, value)
-    : resolvePropertyAccess(
-        parent,
-        property.name,
-        undefined,
-        env,
-        ctx,
-        property.name
-      );
+  if (parent === property.parent) {
+    return applyPathNarrowing(env, value);
+  }
+  const projected = resolvePropertyAccess(
+    parent,
+    property.name,
+    undefined,
+    env,
+    ctx,
+    property.name
+  );
+  return value.error
+    ? { ...projected, mayReadNull: false, error: true }
+    : projected;
 }
 
 // Local shadowing applies equally to bare calls and identifier expressions.

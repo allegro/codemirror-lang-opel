@@ -302,11 +302,18 @@ describe('runtime-compatible map keys', () => {
 
   it('keeps a returned object property type when the map key is unknown', () => {
     const source = 'val map = {runtimeKey: makeValue()};';
+    const nullableReceiver = expect.objectContaining({
+      severity: 'warning',
+      message: expect.stringContaining(
+        'Property "id" is only defined for some variants'
+      ),
+    });
 
-    expect(lint(`${source} acceptString(map.name.id)`, { runtime })).toEqual(
-      []
-    );
+    expect(lint(`${source} acceptString(map.name.id)`, { runtime })).toEqual([
+      nullableReceiver,
+    ]);
     expect(lint(`${source} acceptInteger(map.name.id)`, { runtime })).toEqual([
+      nullableReceiver,
       expect.objectContaining({
         severity: 'error',
         message: expect.stringContaining("argument of type 'string'"),

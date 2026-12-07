@@ -446,6 +446,94 @@ describe('null-guarded semantic analysis', () => {
     }
   });
 
+  const optionalOwnerRuntime: OpelRuntime = {
+    globals: {
+      holder: {
+        type: 'object',
+        properties: { owner: { $ref: 'Owner' } },
+        additionalProperties: false,
+      },
+    },
+    schemas: {
+      Owner: {
+        type: 'object',
+        properties: { id: { type: 'string' } },
+        required: ['id'],
+        additionalProperties: false,
+      },
+    },
+    methods: {
+      Owner: {
+        greet: {
+          signatures: [{ parameters: [], returns: { type: 'string' } }],
+        },
+      },
+    },
+  };
+
+  it.each([
+    ['.id', 'Property "id" is only defined for some variants'],
+    ['.greet()', 'Method "greet" can only be called on some receiver variants'],
+  ])(
+    'warns on %s through an optional receiver except on its guarded path',
+    (member, message) => {
+      const options = { runtime: optionalOwnerRuntime };
+      for (const [prefix, owner] of [
+        ['', 'holder.owner'],
+        ['val owner = holder.owner; ', 'owner'],
+      ]) {
+        const read = `${owner}${member}`;
+        const guarded = `if (${owner} != null) ${read} else null`;
+        const unguarded = prefix + read;
+        const afterGuard = `${prefix}val guarded = ${guarded}; [guarded, ${read}]`;
+        for (const source of [unguarded, afterGuard]) {
+          const from = source.lastIndexOf(member);
+          expect(lint(source, options), source).toEqual([
+            expect.objectContaining({
+              from,
+              to: from + member.length,
+              severity: 'warning',
+              message: expect.stringContaining(message),
+            }),
+          ]);
+        }
+        expect(lint(prefix + guarded, options)).toEqual([]);
+      }
+
+      expect(
+        lint(
+          `val owner = holder.owner; if (holder['owner'] != null) owner${member} else null`,
+          options
+        )
+      ).toEqual([]);
+    }
+  );
+
+  it.each(['.id', '.greet()'])(
+    'reports only the invalid property when %s follows it',
+    (member) => {
+      for (const source of [
+        `holder.missing${member}`,
+        `val invalid = holder.owner.missing; if (holder.owner != null) invalid${member} else null`,
+        `val invalid = if (true) holder.missing else holder.owner; invalid${member}`,
+      ]) {
+        const from = source.indexOf('.missing');
+        expect(lint(source, { runtime: optionalOwnerRuntime }), source).toEqual(
+          [
+            expect.objectContaining({
+              from,
+              to: from + '.missing'.length,
+              severity: 'error',
+              message: expect.stringContaining(
+                'Property "missing" is not defined'
+              ),
+            }),
+          ]
+        );
+      }
+    }
+  );
+
   it('keeps aliases stable but does not reuse facts for another call or shadow', () => {
     const alias =
       'val item = sketch(1); val alias = item; if (item != null) alias.id else null';
@@ -1026,6 +1114,7 @@ describe('discriminator narrowing', () => {
     } as const;
     const circle = {
       ...shapeSchemas.Circle,
+      required: [...shapeSchemas.Circle.required, 'payload'],
       properties: {
         ...shapeSchemas.Circle.properties,
         payload: {
@@ -1045,6 +1134,7 @@ describe('discriminator narrowing', () => {
     };
     const square = {
       ...shapeSchemas.Square,
+      required: [...shapeSchemas.Square.required, 'payload'],
       properties: { ...shapeSchemas.Square.properties, payload: keep },
     };
     const runtime: OpelRuntime = {
@@ -1134,6 +1224,7 @@ describe('discriminator narrowing', () => {
         ...runtime.schemas,
         Square: {
           ...shapeSchemas.Square,
+          required: [...shapeSchemas.Square.required, 'payload'],
           properties: { ...shapeSchemas.Square.properties, payload: true },
         },
       },

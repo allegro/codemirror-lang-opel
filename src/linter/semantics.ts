@@ -359,21 +359,28 @@ function analyzeUnary(
   const operand: Value = node.lastChild
     ? analyzeExpression(node.lastChild, env, ctx)
     : { schema: ANY_VALUE_SCHEMA };
-  const operator = node.firstChild?.name;
-  if (operator !== NODE.Not && operator !== NODE.Minus) {
+  const operator = node.firstChild;
+  if (operator?.name !== NODE.Not && operator?.name !== NODE.Minus) {
     return operand;
   }
-  if (operator === NODE.Not) {
+  const invalidFunction = hasInvalidFunctionOperand([operand], ctx.runtime);
+  if (invalidFunction) {
+    addInvalidFunctionOperandDiagnostic(operator, ctx);
+  }
+  if (operator.name === NODE.Not) {
     const condition = operand.condition;
     return {
       schema: { type: 'boolean' },
       literal:
         typeof operand.literal === 'boolean' ? !operand.literal : undefined,
-      error: operand.error,
+      error: invalidFunction || operand.error,
       condition: condition
         ? { evaluate: condition.evaluate, negated: !condition.negated }
         : undefined,
     };
+  }
+  if (invalidFunction) {
+    return { schema: ANY_VALUE_SCHEMA, error: true };
   }
   if (typeof operand.literal === 'number') {
     const literal = -operand.literal;
@@ -410,7 +417,8 @@ function analyzeConditional(
   // the unfinished expression may not contain the else-branch yet.
   const expressions = node.getChildren(NODE.Expression);
   if (expressions.length >= 2) {
-    const condition = analyzeCondition(expressions[0], env, ctx);
+    const test = analyzeBooleanOperand(expressions[0], env, ctx);
+    const condition = conditionFromValue(test, env);
     const values: Value[] = [];
     if (condition.canBeTrue) {
       values.push(
@@ -438,6 +446,7 @@ function analyzeConditional(
             values.map(schemaRootForValue)
           ),
           mayReadNull: values.some((value) => value.mayReadNull),
+          error: test.error,
         };
   }
   return analyzeOperators(node, env, ctx);
@@ -672,12 +681,22 @@ function conditionFromValue(value: Value, env: Environment): ConditionResult {
   };
 }
 
-function analyzeCondition(
+function analyzeBooleanOperand(
   node: SyntaxNode,
   env: Environment,
   ctx: SemanticContext
-): ConditionResult {
-  return conditionFromValue(analyzeExpression(node, env, ctx), env);
+): Value {
+  const value = analyzeExpression(node, env, ctx);
+  if (!hasInvalidFunctionOperand([value], ctx.runtime)) {
+    return value;
+  }
+  addDiagnostic(
+    node,
+    'error',
+    'A function value cannot be used as a boolean condition.',
+    ctx.diagnostics
+  );
+  return { ...value, error: true };
 }
 
 function invertCondition(condition: ConditionResult): ConditionResult {
@@ -1788,30 +1807,24 @@ function analyzeOperators(
   }
   if (parts.length > 0) {
     const values = parts.map((part) => analyzeExpression(part, env, ctx));
-    const isBooleanExpression =
-      (node.name === NODE.OrExpression &&
-        node.getChildren(NODE.LogicalOr).length > 0) ||
-      (node.name === NODE.AndExpression &&
-        node.getChildren(NODE.LogicalAnd).length > 0) ||
-      (node.name === NODE.EqualityExpression &&
-        (node.getChildren(NODE.EqualityOp).length > 0 ||
-          node.getChildren(NODE.InequalityOp).length > 0)) ||
-      (node.name === NODE.RelationalExpression &&
-        [
-          NODE.GreaterThan,
-          NODE.GreaterThanOrEqual,
-          NODE.LessThan,
-          NODE.LessThanOrEqual,
-        ].some((name) => node.getChildren(name).length > 0));
-    if (isBooleanExpression) {
+    if (node.name === NODE.RelationalExpression) {
+      const operators = [
+        ...node.getChildren(NODE.GreaterThan),
+        ...node.getChildren(NODE.GreaterThanOrEqual),
+        ...node.getChildren(NODE.LessThan),
+        ...node.getChildren(NODE.LessThanOrEqual),
+      ].sort((left, right) => left.from - right.from);
+      if (operators.length > 0) {
+        return analyzeOrderingComparison(operators, values, ctx);
+      }
+    }
+    if (node.name === NODE.EqualityExpression) {
       const equalityOperators = [
         ...node.getChildren(NODE.EqualityOp),
         ...node.getChildren(NODE.InequalityOp),
       ].sort((left, right) => left.from - right.from);
       const condition =
-        node.name === NODE.EqualityExpression &&
-        equalityOperators.length === 1 &&
-        values.length === 2
+        equalityOperators.length === 1 && values.length === 2
           ? (scope: Environment) =>
               comparisonCondition(
                 equalityOperators[0].name,
@@ -1821,10 +1834,12 @@ function analyzeOperators(
                 ctx
               )
           : undefined;
-      return {
-        schema: { type: 'boolean' },
-        ...(condition ? { condition: { evaluate: condition } } : {}),
-      };
+      if (equalityOperators.length > 0) {
+        return {
+          schema: { type: 'boolean' },
+          ...(condition ? { condition: { evaluate: condition } } : {}),
+        };
+      }
     }
     if (
       node.name === NODE.AdditiveExpression ||
@@ -1864,6 +1879,27 @@ function analyzeOperators(
   return { schema: ANY_VALUE_SCHEMA };
 }
 
+function analyzeOrderingComparison(
+  operators: SyntaxNode[],
+  values: Value[],
+  ctx: SemanticContext
+): Value {
+  const result: Value = { schema: { type: 'boolean' } };
+  const invalidOperator = operators.find((_, index) => {
+    // Chained comparisons use the preceding comparison's boolean result.
+    const left = index === 0 ? values[0] : result;
+    const right = values[index + 1];
+    return (
+      right !== undefined &&
+      hasInvalidFunctionOperand([left, right], ctx.runtime)
+    );
+  });
+  if (invalidOperator) {
+    addInvalidFunctionOperandDiagnostic(invalidOperator, ctx);
+  }
+  return { ...result, error: invalidOperator !== undefined };
+}
+
 function analyzeLogicalOperator(
   parts: SyntaxNode[],
   env: Environment,
@@ -1877,7 +1913,7 @@ function analyzeLogicalOperator(
     operator,
     ctx,
     (index, scope) => {
-      const operand = analyzeExpression(parts[index], scope, ctx);
+      const operand = analyzeBooleanOperand(parts[index], scope, ctx);
       operands.push(operand);
       return operand;
     }
@@ -1906,7 +1942,11 @@ function analyzeLogicalOperator(
     results.set(narrowings, condition);
     return condition;
   }
-  return { schema: { type: 'boolean' }, condition: { evaluate } };
+  return {
+    schema: { type: 'boolean' },
+    condition: { evaluate },
+    error: operands.some((operand) => operand.error),
+  };
 }
 
 function evaluateLogicalCondition(
@@ -1961,6 +2001,11 @@ function validateArithmeticOperands(
     if (!left || !right) {
       continue;
     }
+    if (hasInvalidFunctionOperand([left, right], ctx.runtime)) {
+      addInvalidFunctionOperandDiagnostic(operator, ctx);
+      invalid = true;
+      continue;
+    }
 
     const leftTypes = getSchemaTypes(
       left.schema,
@@ -2001,6 +2046,42 @@ function validateArithmeticOperands(
   }
 
   return invalid;
+}
+
+function hasInvalidFunctionOperand(
+  operands: Value[],
+  runtime: OpelRuntime
+): boolean {
+  return (
+    operands.every(
+      (value) => !value.error && value.schema !== NO_VALUES_SCHEMA
+    ) && operands.some((value) => isKnownFunctionValue(value, runtime))
+  );
+}
+
+function addInvalidFunctionOperandDiagnostic(
+  operator: SyntaxNode,
+  ctx: SemanticContext
+): void {
+  const operatorText = ctx.source.slice(operator.from, operator.to);
+  addDiagnostic(
+    operator,
+    'error',
+    `Operator '${operatorText}' cannot be applied to a function value.`,
+    ctx.diagnostics
+  );
+}
+
+function isKnownFunctionValue(value: Value, runtime: OpelRuntime): boolean {
+  return (
+    value.callable !== undefined ||
+    (typeof value.schema !== 'boolean' &&
+      resolveSchemaVariants(
+        value.schema,
+        schemaRootForValue(value),
+        runtime
+      ).every((variant) => Boolean(schemaObject(variant.schema)?.callable)))
+  );
 }
 
 function isValidArithmeticPair(

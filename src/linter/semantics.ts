@@ -2081,6 +2081,11 @@ function analyzeOperators(
   }
   if (parts.length > 0) {
     const values = parts.map((part) => analyzeExpression(part, env, ctx));
+    const isAdditive = node.name === NODE.AdditiveExpression;
+    const hasAddition =
+      isAdditive && node.getChildren(NODE.Plus).length > 0;
+    const hasSubtraction =
+      isAdditive && node.getChildren(NODE.Minus).length > 0;
     if (node.name === NODE.RelationalExpression) {
       const operators = [
         ...node.getChildren(NODE.GreaterThan),
@@ -2123,10 +2128,7 @@ function analyzeOperators(
         return { schema: ANY_VALUE_SCHEMA, error: true };
       }
     }
-    if (
-      node.name === NODE.AdditiveExpression &&
-      node.getChildren(NODE.Plus).length > 0
-    ) {
+    if (hasAddition) {
       const operandTypes = values.map((value) =>
         getSchemaTypes(value.schema, schemaRootForValue(value), ctx.runtime)
       );
@@ -2139,9 +2141,14 @@ function analyzeOperators(
       }
     }
     if (
-      (node.name === NODE.AdditiveExpression &&
-        (node.getChildren(NODE.Plus).length > 0 ||
-          node.getChildren(NODE.Minus).length > 0)) ||
+      (hasAddition || hasSubtraction) &&
+      allOperandsAreIntegers(values, ctx.runtime)
+    ) {
+      return { schema: { type: 'integer' } };
+    }
+    if (
+      hasAddition ||
+      hasSubtraction ||
       (node.name === NODE.MultiplyExpression &&
         (node.getChildren(NODE.Multiply).length > 0 ||
           node.getChildren(NODE.Divide).length > 0))
@@ -2260,6 +2267,17 @@ function evaluateLogicalCondition(
         : combineOr(condition, child, ctx);
   }
   return condition;
+}
+
+function allOperandsAreIntegers(values: Value[], runtime: OpelRuntime): boolean {
+  return values.every((value) => {
+    const types = getSchemaTypes(
+      value.schema,
+      schemaRootForValue(value),
+      runtime
+    );
+    return types.length > 0 && types.every((type) => type === 'integer');
+  });
 }
 
 // Every pair of known union alternatives must accept the operator; unknown types stay permissive.

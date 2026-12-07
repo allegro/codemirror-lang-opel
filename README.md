@@ -1,6 +1,6 @@
 # @allegro/codemirror-lang-opel
 
-OPEL language support for CodeMirror — syntax highlighting, indentation, folding, autocomplete, and linting.
+OPEL language support for CodeMirror — syntax highlighting, indentation, folding, autocomplete, symbol hover, and linting.
 
 ## Installation
 
@@ -48,7 +48,7 @@ Available options:
 - `enableLinter` (default: `true`)
 - `includeLintGutter` (default: `true`)
 - `warnOnLambdaDefinitions` (default: `true`) — emits a linter warning for each lambda definition.
-- `runtime` (default: absent) — validated runtime metadata used by linting and autocomplete.
+- `runtime` (default: absent) — validated runtime metadata used by linting, autocomplete, and symbol hover.
 
 `runtimeGlobals` was removed. Migrate each name to `runtime.globals`, for example `{ runtime: { globals: { ctx: true } } }`.
 
@@ -114,7 +114,9 @@ const extensions = opelExtensions({
 });
 ```
 
-Use `[opel({ runtime })]` with `opel` imported from the package to offer runtime autocompletion in an editor with lint disabled.
+Use `[opel({ runtime })]` with `opel` imported from the package to offer autocomplete and symbol hover without linting.
+
+Hover over a variable to see its inferred type, or over a function or method name to see its signatures. Runtime globals and dot properties show their types when available. Tooltips include descriptions and deprecation messages supplied by runtime metadata.
 
 The named receiver above makes these expressions type-check:
 

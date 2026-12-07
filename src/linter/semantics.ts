@@ -260,16 +260,28 @@ export function visibleBindingsAt(
   context: RuntimeContext
 ) {
   const ctx = createSemanticContext(source, context);
-  const path: SyntaxNode[] = [];
   // Lezer can end an unfinished expression before the whitespace at the cursor.
   const anchor = source.slice(0, position).trimEnd().length;
-  let node: SyntaxNode | null = tree.resolveInner(anchor, -1);
-  for (; node; node = node.parent) {
+  const env = environmentAt(tree.resolveInner(anchor, -1), position, ctx);
+  for (const [name, binding] of env) {
+    env.set(name, { ...binding, value: valueInScope(env, binding.value, ctx) });
+  }
+  return env;
+}
+
+function environmentAt(
+  target: SyntaxNode,
+  position: number,
+  ctx: SemanticContext
+): Environment {
+  const path: SyntaxNode[] = [];
+  for (let node: SyntaxNode | null = target; node; node = node.parent) {
     path.push(node);
   }
 
   let env = createEnvironment();
-  for (const node of path.reverse()) {
+  for (let index = path.length - 1; index >= 0; index--) {
+    const node = path[index];
     if (node.name === NODE.Body) {
       bindDeclarations(node, env, ctx, position);
     } else if (node.name === NODE.FunctionInstantiation) {
@@ -295,12 +307,97 @@ export function visibleBindingsAt(
             : condition.whenTrue
         );
       }
+    } else if (
+      node.name === NODE.AndExpression ||
+      node.name === NODE.OrExpression
+    ) {
+      const child = path[index - 1];
+      if (!child) {
+        continue;
+      }
+      const isAnd = node.name === NODE.AndExpression;
+      const previousOperands = node
+        .getChildren(isAnd ? NODE.EqualityExpression : NODE.AndExpression)
+        .filter((operand) => operand.to <= child.from);
+      if (previousOperands.length === 0) {
+        continue;
+      }
+      const condition = evaluateLogicalCondition(
+        previousOperands.length,
+        env,
+        isAnd ? 'and' : 'or',
+        ctx,
+        (operand, scope) =>
+          analyzeBooleanOperand(previousOperands[operand], scope, ctx)
+      );
+      env = cloneEnvironment(
+        env,
+        isAnd ? condition.whenTrue : condition.whenFalse
+      );
     }
   }
-  for (const [name, binding] of env) {
-    env.set(name, { ...binding, value: valueInScope(env, binding.value, ctx) });
-  }
   return env;
+}
+
+type InspectedSymbol = { value: Value } | { callables: OpelCallable[] };
+
+export function inspectSymbol(
+  identifier: SyntaxNode,
+  source: string,
+  context: RuntimeContext
+): InspectedSymbol | undefined {
+  const parent = identifier.parent;
+  if (!parent) {
+    return;
+  }
+  if (parent.name === NODE.SingleParam || parent.name === NODE.MultiParam) {
+    return { value: { schema: ANY_VALUE_SCHEMA } };
+  }
+
+  const name = source.slice(identifier.from, identifier.to);
+  const ctx = createSemanticContext(source, context);
+  const env = environmentAt(identifier, identifier.from, ctx);
+  let value: Value | undefined;
+  switch (parent.name) {
+    case NODE.NamedValue:
+    case NODE.FunctionCall:
+      value = lookupIdentifier(name, env, ctx);
+      break;
+    case NODE.VariableName: {
+      const initializer = parent.parent?.getChild(NODE.Expression);
+      value = initializer
+        ? analyzeExpression(initializer, env, ctx)
+        : undefined;
+      break;
+    }
+    case NODE.MethodCall:
+    case NODE.FieldAccess: {
+      const prefix = parent.parent?.parent?.getChild(NODE.Primary);
+      if (!prefix) {
+        return;
+      }
+      const receiver = analyzeExpression(prefix, env, ctx);
+      if (receiver.error) {
+        return;
+      }
+      if (parent.name === NODE.MethodCall) {
+        const callables = [
+          ...new Set(
+            resolveMethods(receiver, name, ctx).filter(
+              (callable): callable is OpelCallable => callable != null
+            )
+          ),
+        ];
+        return callables.length ? { callables } : undefined;
+      }
+      value = resolvePropertyAccess(receiver, name, undefined, env, ctx, name);
+      if (typeof value.schema === 'boolean') {
+        return;
+      }
+      break;
+    }
+  }
+  return value && !value.error ? { value } : undefined;
 }
 
 function analyzeScopeBody(
@@ -2372,18 +2469,36 @@ function quoted(value: unknown): string {
   return typeof value === 'string' ? JSON.stringify(value) : String(value);
 }
 
-// Show compositions directly in completions without expanding intersections.
-export function completionSchemaDescription(
+// Show compositions directly without expanding intersections.
+export function describeSymbolType(
   schema: OpelSchema,
   runtime: OpelRuntime,
-  returnSignature?: OpelSignature
+  root: OpelSchema = schema
 ): string {
-  const root =
-    (returnSignature && LAMBDA_RETURN_ROOTS.get(returnSignature)) ?? schema;
   return (
     schemaDisplayName(schema, runtime) ??
     schemaDescription(schema, root, runtime, new Set(), { remaining: 128 })
   );
+}
+
+export function describeSignature(
+  name: string,
+  signature: OpelSignature,
+  runtime: OpelRuntime
+): string {
+  const parameters = signature.parameters.map(({ name, schema, optional }) => {
+    const type = describeSymbolType(schema, runtime);
+    if (typeof name === 'string' && name) {
+      return `${name}${optional ? '?' : ''}: ${type}`;
+    }
+    return optional ? `[${type}]` : type;
+  });
+  const returns = describeSymbolType(
+    signature.returns,
+    runtime,
+    LAMBDA_RETURN_ROOTS.get(signature)
+  );
+  return `${name}(${parameters.join(', ')}): ${returns}`;
 }
 
 // Keep cycle detection local to each path.
@@ -2512,7 +2627,12 @@ function schemaDescription(
     object.additionalProperties !== undefined ||
     object.patternProperties
   ) {
-    return `{ ${propertyText || '[key: string]: unknown'} }`;
+    const objectType = `{ ${propertyText || '[key: string]: unknown'} }`;
+    return displayBudget && typeNames.includes('object')
+      ? typeNames
+          .map((type) => (type === 'object' ? objectType : type))
+          .join(' | ')
+      : objectType;
   }
   return 'unknown';
 }

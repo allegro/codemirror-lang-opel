@@ -1332,6 +1332,36 @@ describe('runtime-aware semantics', () => {
     expect(lint(source, { runtime: runtimeWithNullableFlag })).toEqual([]);
   });
 
+  it.each(['if (maybe) missing else true', 'maybe && missing'])(
+    'keeps untyped alternatives reachable in %s',
+    (source) => {
+      const options = {
+        runtime: { globals: { maybe: { oneOf: [{ type: 'null' }, {}] } } },
+      } as const;
+      expect(lint(source, options)).toEqual([
+        expect.objectContaining({ message: 'Unknown symbol "missing".' }),
+      ]);
+    }
+  );
+
+  it.each(['item.detail && lookup', 'if (item.detail) lookup + 1 else true'])(
+    'treats a property that must be absent as null in %s',
+    (source) => {
+      const runtimeWithAbsentDetail = {
+        ...runtime,
+        globals: {
+          ...runtime.globals,
+          item: {
+            type: 'object',
+            properties: { detail: false },
+            additionalProperties: false,
+          },
+        },
+      } as const;
+      expect(lint(source, { runtime: runtimeWithAbsentDetail })).toEqual([]);
+    }
+  );
+
   it('enforces required properties and strict local lambda arity', () => {
     const diagnostics = lint('val f = x -> x; f(1, 2)');
     expect(diagnostics.some((d) => d.message.includes('arity'))).toBe(true);

@@ -13,6 +13,8 @@ const OWN_SCHEMA_CONSTRAINTS = new WeakSet<object>();
 
 type AdditionalMapEntry = {
   possibleNames: ReadonlySet<string> | undefined;
+  // Undefined allows any numeric key. Null excludes numeric keys.
+  numericKey: string | null | undefined;
   schema: OpelSchema;
   root: OpelSchema;
 };
@@ -162,7 +164,12 @@ export function createMapLiteralSchema(
     required,
     additionalProperties: mapEntryValueSchema(additionalEntries),
   };
-  if (additionalEntries.some((entry) => entry.possibleNames !== undefined)) {
+  if (
+    additionalEntries.some(
+      (entry) =>
+        entry.possibleNames !== undefined || entry.numericKey !== undefined
+    )
+  ) {
     MAP_EXTRA_ENTRIES.set(schema, additionalEntries);
   }
   if (nullableProperties.size > 0) {
@@ -183,7 +190,7 @@ export function schemaForAdditionalProperty(
   name: string
 ): OpelSchema | undefined {
   const entries = MAP_EXTRA_ENTRIES.get(object);
-  if (!entries) {
+  if (!entries || entries.every((entry) => entry.possibleNames === undefined)) {
     return object.additionalProperties as OpelSchema | undefined;
   }
   return mapEntryValueSchema(
@@ -192,6 +199,40 @@ export function schemaForAdditionalProperty(
         entry.possibleNames === undefined || entry.possibleNames.has(name)
     )
   );
+}
+
+export function schemaForNumericMapKey(
+  object: Record<string, unknown>,
+  key: string | undefined
+): OpelSchema | undefined {
+  const additional = object.additionalProperties as OpelSchema | undefined;
+  const entries = MAP_EXTRA_ENTRIES.get(object);
+  if (!entries) {
+    return additional;
+  }
+  const matching: AdditionalMapEntry[] = [];
+  const seen = new Set<string>();
+  // A later matching key overwrites an earlier entry.
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index];
+    const numericKey = entry.numericKey;
+    if (numericKey === null) {
+      continue;
+    }
+    if (numericKey !== undefined) {
+      if ((key !== undefined && key !== numericKey) || seen.has(numericKey)) {
+        continue;
+      }
+      seen.add(numericKey);
+    }
+    matching.push(entry);
+    if (key !== undefined && numericKey === key) {
+      break;
+    }
+  }
+  return matching.length === entries.length
+    ? additional
+    : mapEntryValueSchema(matching.reverse());
 }
 
 function decodePointerSegment(value: string): string {

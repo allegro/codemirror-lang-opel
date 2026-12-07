@@ -728,6 +728,93 @@ describe('null-guarded semantic analysis', () => {
     ]);
   });
 
+  it('keeps possible string keys when an index has an untyped alternative', () => {
+    const runtime: OpelRuntime = {
+      globals: {
+        key: { oneOf: [{ type: 'integer' }, {}] },
+        box: {
+          oneOf: [
+            { type: 'array', items: { type: 'null' } },
+            {
+              type: 'object',
+              properties: { field: { type: 'string' } },
+              required: ['field'],
+              additionalProperties: false,
+            },
+          ],
+        },
+      },
+    };
+    expect(
+      lint('if (box[key] != null) missing else true', { runtime })
+    ).toEqual([
+      expect.objectContaining({ message: 'Unknown symbol "missing".' }),
+    ]);
+  });
+
+  it('keeps an untyped discriminator alternative after checking for null-only values', () => {
+    const runtime: OpelRuntime = {
+      globals: {
+        item: {
+          type: 'object',
+          properties: { tag: { oneOf: [{ type: 'null' }, {}] } },
+          required: ['tag'],
+          additionalProperties: false,
+        },
+      },
+    };
+    expect(lint("if (item.tag == 'x') missing else true", { runtime })).toEqual(
+      [expect.objectContaining({ message: 'Unknown symbol "missing".' })]
+    );
+  });
+
+  const mixedLiteralRuntime: OpelRuntime = {
+    globals: {
+      flag: { type: 'boolean' },
+      name: { type: 'string' },
+      index: { type: 'integer' },
+    },
+    functions: {
+      num: {
+        signatures: [
+          {
+            parameters: [{ schema: { type: ['integer', 'null'] } }],
+            returns: true,
+          },
+        ],
+      },
+    },
+  };
+
+  it.each([
+    ["1: 'x'", '0'],
+    ["0.0: 'x'", '0'],
+    ["true: 'x'", '0'],
+    ["name: 'x'", 'index'],
+    ["index: 'x', 0: 2", '0'],
+    ["0: 'x', 0: 2", 'index'],
+  ])(
+    'skips nonmatching or overwritten map values from {%s} at [%s]',
+    (entries, key) => {
+      const source = `val box = if (flag) [1] else {${entries}}; num(box[${key}])`;
+      expect(lint(source, { runtime: mixedLiteralRuntime })).toEqual([]);
+    }
+  );
+
+  it.each([
+    ["0: 'x'", '0'],
+    ["0.0: 'x'", '0.0'],
+    ["0: 2, index: 'x'", '0'],
+  ])('keeps matching map values from {%s} at [%s]', (entries, key) => {
+    const source = `val box = if (flag) [1] else {${entries}}; num(box[${key}])`;
+    expect(lint(source, { runtime: mixedLiteralRuntime })).toEqual([
+      expect.objectContaining({
+        severity: 'error',
+        message: expect.stringContaining('Type mismatch: argument'),
+      }),
+    ]);
+  });
+
   const optionalReadRuntime: OpelRuntime = {
     globals: {
       item: {

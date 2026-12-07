@@ -24,6 +24,7 @@ import {
   createMapLiteralSchema,
   mapPropertyMayReadNull,
   schemaForAdditionalProperty,
+  schemaForNumericMapKey,
   combineSchemaValues,
   resolveSchemaVariants,
   getSchemaTypes,
@@ -153,6 +154,31 @@ function stablePathKey(path: StablePath): string {
 // Derived values resolve local references against the document that introduced them.
 function schemaRootForValue(value: Value): OpelSchema {
   return value.root ?? value.schema;
+}
+
+// A definite type requires evidence from every possible alternative.
+function valueHasOnlyTypes(
+  value: Value,
+  runtime: OpelRuntime,
+  allowedTypes: readonly string[]
+): boolean {
+  if (value.mayReadNull && !allowedTypes.includes('null')) {
+    return false;
+  }
+  const possible = resolveSchemaVariants(
+    value.schema,
+    schemaRootForValue(value),
+    runtime
+  ).filter((variant) => variant.schema !== false);
+  return (
+    (!!value.mayReadNull || possible.length > 0) &&
+    possible.every((variant) => {
+      const types = getSchemaTypes(variant.schema, variant.root, runtime);
+      return (
+        types.length > 0 && types.every((type) => allowedTypes.includes(type))
+      );
+    })
+  );
 }
 
 function narrowingSchema(value: Value): NarrowedSchema {
@@ -681,16 +707,15 @@ function conditionFromValue(
     return value.condition.negated ? invertCondition(result) : result;
   }
   const narrowings = environmentNarrowings(env);
-  const types =
-    value.literal === undefined
-      ? getSchemaTypes(value.schema, schemaRootForValue(value), runtime)
-      : [];
   // Logical operators and if treat null as false.
   return {
     canBeTrue:
       value.literal !== false &&
       value.literal !== null &&
-      !(types.length === 1 && types[0] === 'null'),
+      !(
+        value.literal === undefined &&
+        valueHasOnlyTypes(value, runtime, ['null'])
+      ),
     canBeFalse: value.literal !== true,
     whenTrue: narrowings,
     whenFalse: narrowings,
@@ -875,6 +900,14 @@ function decimalLiteralParts(source: string): {
     unscaled:
       normalized === '0' ? normalized : `${negative ? '-' : ''}${normalized}`,
   };
+}
+
+function numericLiteralKey(value: Value): string | undefined {
+  if (value.numericText === undefined) {
+    return undefined;
+  }
+  const { scale, unscaled } = decimalLiteralParts(value.numericText);
+  return `${scale}:${unscaled}`;
 }
 
 function scalarComparison(
@@ -1249,12 +1282,7 @@ function comparisonCondition(
     (typeof candidate === 'string' || typeof candidate === 'boolean')
   ) {
     // A null guard can narrow the property without changing the parent schema.
-    const types = getSchemaTypes(
-      pathValue.schema,
-      schemaRootForValue(pathValue),
-      ctx.runtime
-    );
-    if (types.length === 1 && types[0] === 'null') {
+    if (valueHasOnlyTypes(pathValue, ctx.runtime, ['null'])) {
       return {
         canBeTrue: !equality,
         canBeFalse: equality,
@@ -1437,18 +1465,14 @@ function analyzePostfixExpression(
           key.literal >= 0
             ? key.literal
             : undefined;
-        const indexTypes =
-          hasArray && hasMap && key.literal === undefined
-            ? getSchemaTypes(key.schema, schemaRootForValue(key), ctx.runtime)
-            : [];
-        const numericKey =
+        const keyIsNumeric =
           listIndex !== undefined ||
-          (indexTypes.length > 0 &&
-            indexTypes.every(
-              (type) => type === 'integer' || type === 'number'
-            ));
+          (hasArray &&
+            hasMap &&
+            key.literal === undefined &&
+            valueHasOnlyTypes(key, ctx.runtime, ['integer', 'number']));
         // A map alternative can accept keys that are invalid list indices.
-        if (hasArray && (!hasMap || numericKey)) {
+        if (hasArray && (!hasMap || keyIsNumeric)) {
           if (key.literal !== undefined && listIndex === undefined) {
             addDiagnostic(
               field,
@@ -1457,6 +1481,7 @@ function analyzePostfixExpression(
               ctx.diagnostics
             );
           } else {
+            const numericKey = numericLiteralKey(key);
             let mayReadNull =
               !!value.mayReadNull || receiverTypes.includes('null') || hasMap;
             const itemValues = resolveSchemaVariants(
@@ -1471,11 +1496,8 @@ function analyzePostfixExpression(
               );
               const object = schemaObject(resolution.schema);
               const schemas: OpelSchema[] = [];
-              if (types.includes('object')) {
-                // Numeric keys can only match additional map entries.
-                const extra = object?.additionalProperties as
-                  | OpelSchema
-                  | undefined;
+              if (types.includes('object') && object) {
+                const extra = schemaForNumericMapKey(object, numericKey);
                 if (extra !== false) {
                   schemas.push(extra ?? ANY_VALUE_SCHEMA);
                 }
@@ -1746,6 +1768,23 @@ function mapKeyNames(key: Value, ctx: SemanticContext): MapKeyNames {
   };
 }
 
+function mapNumericKey(
+  key: Value,
+  ctx: SemanticContext
+): string | null | undefined {
+  if (key.literal !== undefined) {
+    return typeof key.literal === 'number' ? numericLiteralKey(key) : null;
+  }
+  return schemaAllowsType(
+    key.schema,
+    'integer',
+    schemaRootForValue(key),
+    ctx.runtime
+  )
+    ? undefined
+    : null;
+}
+
 function analyzeMap(
   map: SyntaxNode,
   env: Environment,
@@ -1754,6 +1793,7 @@ function analyzeMap(
   const entries: (MapKeyNames & {
     value: Value;
     identity: Value | string | undefined;
+    numericKey: string | null | undefined;
   })[] = [];
   const lastEntryByIdentity = new Map<Value | string, number>();
   const pairs = map.getChild(NODE.Pairs);
@@ -1786,6 +1826,7 @@ function analyzeMap(
       value: { ...value, schema: propertySchema, root: propertyRoot },
       ...mapKeyNames(keyValue, ctx),
       identity,
+      numericKey: mapNumericKey(keyValue, ctx),
     });
   }
   // Analyze overwritten entries too, then omit them from the resulting shape.
@@ -1828,8 +1869,9 @@ function analyzeMap(
   }
   const additionalEntries = remaining
     .filter((entry) => entry.names === undefined)
-    .map(({ possibleNames, value }) => ({
+    .map(({ possibleNames, numericKey, value }) => ({
       possibleNames,
+      numericKey,
       schema: value.schema,
       root: schemaRootForValue(value),
     }));

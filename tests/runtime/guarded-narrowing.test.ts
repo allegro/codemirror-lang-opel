@@ -1437,6 +1437,68 @@ describe('discriminator narrowing', () => {
 });
 
 describe('numeric equality guards', () => {
+  const numericRuntime: OpelRuntime = {
+    ...geometryRuntime,
+    globals: { item: { $ref: 'NonNullShape' } },
+    schemas: {
+      ...shapeSchemas,
+      Circle: {
+        ...shapeSchemas.Circle,
+        properties: {
+          ...shapeSchemas.Circle.properties,
+          kind: { type: 'integer', const: 1 },
+        },
+      },
+      Square: {
+        ...shapeSchemas.Square,
+        properties: {
+          ...shapeSchemas.Square.properties,
+          kind: { type: 'number', enum: [2, 3.5] },
+        },
+      },
+    },
+  };
+
+  it.each([
+    'if (item.kind == 1) item.radius else null',
+    "if (1.0 == item['kind']) item.circleMethod() else null",
+    'val tag = item.kind; if (tag == 3.5) item.side else null',
+    'if (item.kind != 1) null else item.radius',
+    'if (!(1 != item.kind)) item.circleMethod() else null',
+    'if (item.kind == 1 && item.kind == 2) missing else true',
+  ])('narrows numeric discriminator variants in %s', (source) => {
+    expect(lint(source, { runtime: numericRuntime })).toEqual([]);
+  });
+
+  it('keeps equal magnitudes on the unequal outcome when tag scale is unknown', () => {
+    const source = 'if (item.kind == 1) item.radius else item.side';
+    const diagnostics = lint(source, { runtime: numericRuntime });
+    expect(diagnostics).toEqual([
+      expect.objectContaining({
+        severity: 'warning',
+        message: expect.stringContaining('Property "side" is only defined'),
+      }),
+    ]);
+  });
+
+  it.each([
+    'if (item.kind == 1.00000001) missing else true',
+    'if (item.kind != 1.5) true else missing',
+    'if (item.kind != 200) true else missing',
+  ])(
+    'keeps a possible rounding or failed-conversion outcome in %s',
+    (source) => {
+      expect(lint(source, { runtime: numericRuntime })).toEqual([
+        expect.objectContaining({ message: 'Unknown symbol "missing".' }),
+      ]);
+    }
+  );
+
+  it('can rule out equality with a fractional literal on the left of inequality', () => {
+    const source = 'if (1.5 != item.kind) true else missing';
+    expect(lint(source, { runtime: numericRuntime })).toEqual([]);
+  });
+
   it('respects OPEL BigDecimal scale when folding numeric literal comparisons', () => {
     expect(lint('if (1.0 == 1) missingNumericBranch else true')).toEqual([]);
     expect(lint('if (1.0 == 1.0) true else missingNumericBranch')).toEqual([]);

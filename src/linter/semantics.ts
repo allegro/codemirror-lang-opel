@@ -943,6 +943,46 @@ function scalarComparison(
   return undefined;
 }
 
+function compareNumericDiscriminator(
+  literal: number,
+  source: string | undefined,
+  tag: number,
+  checkLiteralConversion: boolean
+): false | undefined {
+  if (
+    source === undefined ||
+    !Number.isFinite(literal) ||
+    !Number.isFinite(tag)
+  ) {
+    return undefined;
+  }
+  // Schema numbers lack scale. Allow for Float rounding on both operands.
+  // 2 ** -126 is the smallest normal Float, and 2 ** -22 is twice the
+  // spacing above 1. Together they give a floor of two subnormal steps.
+  const magnitude = Math.max(2 ** -126, Math.abs(literal), Math.abs(tag));
+  if (Math.abs(literal - tag) <= magnitude * 2 ** -22) {
+    return undefined;
+  }
+  if (checkLiteralConversion && Number.isInteger(tag)) {
+    // OPEL returns false for != too if converting the right operand fails.
+    // The schema does not identify which Java integral type holds the tag.
+    const mayOverflow = [2 ** 7, 2 ** 15, 2 ** 31].some(
+      (limit) =>
+        tag >= -limit && tag < limit && (literal < -limit || literal >= limit)
+    );
+    if (
+      !Number.isSafeInteger(literal) ||
+      /\.\d*[1-9]/.test(source) ||
+      mayOverflow
+    ) {
+      return undefined;
+    }
+  }
+  return false;
+}
+
+type DiscriminatorComparison = (tag: unknown) => boolean | undefined;
+
 function schemaScalarValues(object: Record<string, unknown>): unknown[] | null {
   if (object.const !== undefined) {
     return [object.const];
@@ -953,7 +993,7 @@ function schemaScalarValues(object: Record<string, unknown>): unknown[] | null {
 function propertyComparisonPossibilities(
   schema: OpelSchema,
   root: OpelSchema,
-  candidate: string | boolean,
+  compare: DiscriminatorComparison,
   ctx: SemanticContext
 ): { equal: boolean; unequal: boolean } {
   let equal = false;
@@ -974,7 +1014,7 @@ function propertyComparisonPossibilities(
       continue;
     }
     for (const value of values) {
-      const comparison = scalarComparison(candidate, value);
+      const comparison = compare(value);
       if (comparison === true) {
         equal = true;
       } else if (comparison === false) {
@@ -995,7 +1035,7 @@ function propertyComparisonPossibilities(
 function filterDiscriminator(
   value: Value,
   property: string,
-  candidate: string | boolean,
+  compare: DiscriminatorComparison,
   wantEqual: boolean,
   ctx: SemanticContext
 ): Narrowing {
@@ -1040,7 +1080,7 @@ function filterDiscriminator(
         ? propertyComparisonPossibilities(
             propertySchema,
             schemaRootFor(propertySchema, variant.root),
-            candidate,
+            compare,
             ctx
           )
         : { equal: true, unequal: true };
@@ -1275,11 +1315,13 @@ function comparisonCondition(
 
   const pathValue = left.propertyPath ? left : right;
   const property = pathValue.propertyPath;
-  const candidate = (pathValue === left ? right : left).literal;
-  // Numeric schema values lose their source scale, so they cannot narrow safely.
+  const candidateValue = pathValue === left ? right : left;
+  const candidate = candidateValue.literal;
   if (
     property &&
-    (typeof candidate === 'string' || typeof candidate === 'boolean')
+    (typeof candidate === 'string' ||
+      typeof candidate === 'boolean' ||
+      typeof candidate === 'number')
   ) {
     // A null guard can narrow the property without changing the parent schema.
     if (valueHasOnlyTypes(pathValue, ctx.runtime, ['null'])) {
@@ -1290,15 +1332,22 @@ function comparisonCondition(
         whenFalse: base,
       };
     }
+    const compare: DiscriminatorComparison = (tag) =>
+      typeof candidate === 'number' && typeof tag === 'number'
+        ? compareNumericDiscriminator(
+            candidate,
+            candidateValue.numericText,
+            tag,
+            !equality && pathValue === left
+          )
+        : scalarComparison(candidate, tag);
     const parent = valueInScope(env, property.parent, ctx);
     return narrowedCondition(
       env,
       parent,
       equality,
-      (value) =>
-        filterDiscriminator(value, property.name, candidate, true, ctx),
-      (value) =>
-        filterDiscriminator(value, property.name, candidate, false, ctx),
+      (value) => filterDiscriminator(value, property.name, compare, true, ctx),
+      (value) => filterDiscriminator(value, property.name, compare, false, ctx),
       ctx
     );
   }

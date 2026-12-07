@@ -745,6 +745,30 @@ describe('discriminator narrowing', () => {
     additionalProperties: false,
   };
 
+  it('skips a discriminator match after an optional tag is proven null', () => {
+    const runtime: OpelRuntime = {
+      globals: { item: { ...taggedItem, required: [] } },
+    };
+    const sources = [
+      "if (item.tag == null && item.tag == 'x') missing else true",
+      `val tag = item.tag; val absent = tag == null;
+        if (absent && 'x' == item['tag']) missing else true`,
+    ];
+    for (const source of sources) {
+      expect(lint(source, { runtime })).toEqual([]);
+    }
+
+    expect(
+      diagnosticsWith(
+        'Unknown symbol',
+        "if (item.tag == null && item.tag != 'x') missing else true",
+        runtime
+      )
+    ).toEqual([
+      expect.objectContaining({ message: 'Unknown symbol "missing".' }),
+    ]);
+  });
+
   it.each<[string, OpelSchema]>([
     ['nullable', { ...taggedItem, nullable: true }],
     ['type array', { ...taggedItem, type: ['object', 'null'] }],

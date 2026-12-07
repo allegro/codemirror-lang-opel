@@ -1209,6 +1209,20 @@ function comparisonCondition(
     property &&
     (typeof candidate === 'string' || typeof candidate === 'boolean')
   ) {
+    // A null guard can narrow the property without changing the parent schema.
+    const types = getSchemaTypes(
+      pathValue.schema,
+      schemaRootForValue(pathValue),
+      ctx.runtime
+    );
+    if (types.length === 1 && types[0] === 'null') {
+      return {
+        canBeTrue: !equality,
+        canBeFalse: equality,
+        whenTrue: base,
+        whenFalse: base,
+      };
+    }
     const parent = valueInScope(env, property.parent, ctx);
     return narrowedCondition(
       env,

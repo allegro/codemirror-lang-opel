@@ -22,6 +22,7 @@ import {
   schemaRootFor,
   createUnionSchema,
   createMapLiteralSchema,
+  mapPropertyMayReadNull,
   schemaForAdditionalProperty,
   combineSchemaValues,
   resolveSchemaVariants,
@@ -114,6 +115,9 @@ const ENVIRONMENT_NARROWINGS = new WeakMap<Environment, PathNarrowings>();
 const ANY_VALUE_SCHEMA = true;
 const NO_VALUES_SCHEMA = false;
 const NULL_VALUE_SCHEMA: OpelSchema = { type: 'null' };
+// Inferred containers and lambdas keep guard information alongside their types.
+const NULLABLE_LIST_INDICES = new WeakMap<object, ReadonlySet<number>>();
+const LAMBDA_RETURN_MAY_READ_NULL = new WeakSet<OpelSignature>();
 const MAX_SAVED_GUARD_REPLAYS = 128;
 const MAX_PROPERTY_REFINEMENT_STEPS = 128;
 
@@ -418,7 +422,7 @@ function analyzeConditional(
   const expressions = node.getChildren(NODE.Expression);
   if (expressions.length >= 2) {
     const test = analyzeBooleanOperand(expressions[0], env, ctx);
-    const condition = conditionFromValue(test, env);
+    const condition = conditionFromValue(test, env, ctx.runtime);
     const values: Value[] = [];
     if (condition.canBeTrue) {
       values.push(
@@ -667,14 +671,26 @@ function joinPropertyRoutes(
   };
 }
 
-function conditionFromValue(value: Value, env: Environment): ConditionResult {
+function conditionFromValue(
+  value: Value,
+  env: Environment,
+  runtime: OpelRuntime
+): ConditionResult {
   if (value.condition) {
     const result = value.condition.evaluate(env);
     return value.condition.negated ? invertCondition(result) : result;
   }
   const narrowings = environmentNarrowings(env);
+  const types =
+    value.literal === undefined
+      ? getSchemaTypes(value.schema, schemaRootForValue(value), runtime)
+      : [];
+  // Logical operators and if treat null as false.
   return {
-    canBeTrue: value.literal !== false,
+    canBeTrue:
+      value.literal !== false &&
+      value.literal !== null &&
+      !(types.length === 1 && types[0] === 'null'),
     canBeFalse: value.literal !== true,
     whenTrue: narrowings,
     whenFalse: narrowings,
@@ -998,7 +1014,11 @@ function filterDiscriminator(
     if (wantEqual) {
       return possibilities.equal ? withoutNull(variant, types) : undefined;
     }
-    if (!required || possibilities.unequal) {
+    if (
+      !required ||
+      possibilities.unequal ||
+      mapPropertyMayReadNull(object, property)
+    ) {
       return variant;
     }
     return canBeNull
@@ -1355,16 +1375,16 @@ function analyzeLambda(
     ? analyzeExpression(body.firstChild, localEnvironment, ctx)
     : { schema: ANY_VALUE_SCHEMA };
   addUnusedBindingDiagnostics(bindings, ctx);
-  return callableValue({
-    signatures: [
-      {
-        parameters: names.map(
-          (name): OpelParameter => ({ name, schema: ANY_VALUE_SCHEMA })
-        ),
-        returns: returnValue.schema,
-      },
-    ],
-  });
+  const signature: OpelSignature = {
+    parameters: names.map(
+      (name): OpelParameter => ({ name, schema: ANY_VALUE_SCHEMA })
+    ),
+    returns: returnValue.schema,
+  };
+  if (returnValue.mayReadNull) {
+    LAMBDA_RETURN_MAY_READ_NULL.add(signature);
+  }
+  return callableValue({ signatures: [signature] });
 }
 
 function analyzePostfixExpression(
@@ -1409,11 +1429,27 @@ function analyzePostfixExpression(
           receiverRoot,
           ctx.runtime
         );
-        if (receiverTypes.includes('array')) {
-          if (
-            key.literal !== undefined &&
-            (!Number.isInteger(key.literal) || (key.literal as number) < 0)
-          ) {
+        const hasArray = receiverTypes.includes('array');
+        const hasMap = receiverTypes.includes('object');
+        const listIndex =
+          typeof key.literal === 'number' &&
+          Number.isInteger(key.literal) &&
+          key.literal >= 0
+            ? key.literal
+            : undefined;
+        const indexTypes =
+          hasArray && hasMap && key.literal === undefined
+            ? getSchemaTypes(key.schema, schemaRootForValue(key), ctx.runtime)
+            : [];
+        const numericKey =
+          listIndex !== undefined ||
+          (indexTypes.length > 0 &&
+            indexTypes.every(
+              (type) => type === 'integer' || type === 'number'
+            ));
+        // A map alternative can accept keys that are invalid list indices.
+        if (hasArray && (!hasMap || numericKey)) {
+          if (key.literal !== undefined && listIndex === undefined) {
             addDiagnostic(
               field,
               'error',
@@ -1421,6 +1457,8 @@ function analyzePostfixExpression(
               ctx.diagnostics
             );
           } else {
+            let mayReadNull =
+              !!value.mayReadNull || receiverTypes.includes('null') || hasMap;
             const itemValues = resolveSchemaVariants(
               value.schema,
               receiverRoot,
@@ -1431,20 +1469,31 @@ function analyzePostfixExpression(
                 resolution.root,
                 ctx.runtime
               );
-              if (types.length > 0 && !types.includes('array')) {
-                return [];
+              const object = schemaObject(resolution.schema);
+              const schemas: OpelSchema[] = [];
+              if (types.includes('object')) {
+                // Numeric keys can only match additional map entries.
+                const extra = object?.additionalProperties as
+                  | OpelSchema
+                  | undefined;
+                if (extra !== false) {
+                  schemas.push(extra ?? ANY_VALUE_SCHEMA);
+                }
               }
-              const items = schemaObject(resolution.schema)?.items as
-                | OpelSchema
-                | undefined;
-              return items !== undefined
-                ? [
-                    {
-                      schema: items,
-                      root: schemaRootFor(items, resolution.root),
-                    },
-                  ]
-                : [{ schema: ANY_VALUE_SCHEMA, root: resolution.root }];
+              if (types.length === 0 || types.includes('array')) {
+                const nullableIndices = object
+                  ? NULLABLE_LIST_INDICES.get(object)
+                  : undefined;
+                mayReadNull ||=
+                  nullableIndices !== undefined &&
+                  (listIndex === undefined || nullableIndices.has(listIndex));
+                const items = object?.items as OpelSchema | undefined;
+                schemas.push(items ?? ANY_VALUE_SCHEMA);
+              }
+              return schemas.map((schema) => ({
+                schema,
+                root: schemaRootFor(schema, resolution.root),
+              }));
             });
             const itemSchema = createUnionSchema(
               itemValues.map((item) => item.schema),
@@ -1453,7 +1502,7 @@ function analyzePostfixExpression(
             value = {
               schema: itemSchema,
               root: itemValues[0]?.root ?? receiverRoot,
-              mayReadNull: value.mayReadNull || receiverTypes.includes('null'),
+              mayReadNull,
             };
           }
         } else if (
@@ -1469,7 +1518,8 @@ function analyzePostfixExpression(
             expression ? staticStringKey(expression, ctx.source) : undefined
           );
         } else if (
-          receiverTypes.includes('object') &&
+          hasMap &&
+          !hasArray &&
           schemaObject(value.schema)?.additionalProperties === false
         ) {
           addDiagnostic(
@@ -1604,14 +1654,24 @@ function analyzeList(
         .getChildren(NODE.Expression)
         .map((arg) => analyzeExpression(arg, env, ctx))
     : [];
+  const schema = {
+    type: 'array' as const,
+    items: createUnionSchema(
+      values.map((value) => value.schema),
+      values.map(schemaRootForValue)
+    ),
+  };
+  const nullableIndices = new Set<number>();
+  for (const [index, value] of values.entries()) {
+    if (value.mayReadNull) {
+      nullableIndices.add(index);
+    }
+  }
+  if (nullableIndices.size > 0) {
+    NULLABLE_LIST_INDICES.set(schema, nullableIndices);
+  }
   return {
-    schema: {
-      type: 'array',
-      items: createUnionSchema(
-        values.map((value) => value.schema),
-        values.map(schemaRootForValue)
-      ),
-    },
+    schema,
     literal: values.every((value) => value.literal !== undefined)
       ? values.map((value) => value.literal)
       : undefined,
@@ -1736,6 +1796,7 @@ function analyzeMap(
   );
   const properties: Record<string, OpelSchema> = Object.create(null);
   const required: string[] = [];
+  const nullableProperties = new Set<string>();
   const names = new Set(
     remaining.flatMap((entry) => (entry.names ? [...entry.names] : []))
   );
@@ -1760,6 +1821,9 @@ function analyzeMap(
     );
     if (guaranteed) {
       required.push(name);
+      if (values.some((value) => value.mayReadNull)) {
+        nullableProperties.add(name);
+      }
     }
   }
   const additionalEntries = remaining
@@ -1781,7 +1845,12 @@ function analyzeMap(
     }
   }
   return {
-    schema: createMapLiteralSchema(properties, required, additionalEntries),
+    schema: createMapLiteralSchema(
+      properties,
+      required,
+      additionalEntries,
+      nullableProperties
+    ),
     literal: hasLiteral ? literal : undefined,
   };
 }
@@ -1929,7 +1998,11 @@ function analyzeLogicalOperator(
     // A shared guard can be reached under exponentially many distinct scopes.
     // After the replay budget, keep the incoming refinements and both outcomes.
     if (ctx.remainingGuardReplays === 0) {
-      return conditionFromValue({ schema: ANY_VALUE_SCHEMA }, scope);
+      return conditionFromValue(
+        { schema: ANY_VALUE_SCHEMA },
+        scope,
+        ctx.runtime
+      );
     }
     ctx.remainingGuardReplays--;
     const condition = evaluateLogicalCondition(
@@ -1937,7 +2010,10 @@ function analyzeLogicalOperator(
       scope,
       operator,
       ctx,
-      (index) => operands[index]
+      (index, operandScope) => {
+        const operand = operands[index];
+        return operand && valueInScope(operandScope, operand, ctx);
+      }
     );
     results.set(narrowings, condition);
     return condition;
@@ -1958,7 +2034,7 @@ function evaluateLogicalCondition(
 ): ConditionResult {
   const unknown = { schema: ANY_VALUE_SCHEMA };
   const first = operandCount > 0 ? readOperand(0, env) : undefined;
-  let condition = conditionFromValue(first ?? unknown, env);
+  let condition = conditionFromValue(first ?? unknown, env, ctx.runtime);
   for (let index = 1; index < operandCount; index++) {
     const reachable =
       operator === 'and' ? condition.canBeTrue : condition.canBeFalse;
@@ -1970,7 +2046,8 @@ function evaluateLogicalCondition(
     const childEnv = cloneEnvironment(env, narrowings);
     const child = conditionFromValue(
       readOperand(index, childEnv) ?? unknown,
-      childEnv
+      childEnv,
+      ctx.runtime
     );
     condition =
       operator === 'and'
@@ -2658,6 +2735,9 @@ function analyzeCall(
   return {
     schema: resultSchema,
     root: schemaRootFor(resultSchema, resultSchema),
+    mayReadNull: signatures.some((item) =>
+      LAMBDA_RETURN_MAY_READ_NULL.has(item)
+    ),
   };
 }
 
@@ -2968,7 +3048,11 @@ function resolvePropertyAccess(
       continue;
     }
     // OPEL field access returns null when the key is absent.
-    if (!Array.isArray(object.required) || !object.required.includes(name)) {
+    if (
+      !Array.isArray(object.required) ||
+      !object.required.includes(name) ||
+      mapPropertyMayReadNull(object, name)
+    ) {
       mayReadNull = true;
     }
     const properties = isRecord(object.properties) ? object.properties : {};

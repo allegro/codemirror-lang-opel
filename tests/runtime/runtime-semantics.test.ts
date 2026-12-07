@@ -1280,6 +1280,7 @@ describe('runtime-aware semantics', () => {
     ['true && lookup', 'lookup'],
     ['lookup || false', 'lookup'],
     ['false || lookup', 'lookup'],
+    ['null || lookup', 'lookup'],
     ['if (lookup) true else false', 'lookup'],
     ['val callback = lookup; if (callback) true else false', 'callback'],
     [
@@ -1309,12 +1310,26 @@ describe('runtime-aware semantics', () => {
   it.each([
     'false && lookup',
     'true || lookup',
+    'null && lookup',
+    'val unset = null; unset && lookup',
     'false && !lookup',
     'true || (lookup < lookup)',
     'if (false) lookup && true else true',
+    'if (null) lookup + 1 else true',
     'if (true) true else !lookup',
   ])('skips the unevaluated function operand in %s', (source) => {
     expect(lint(source, { runtime })).toEqual([]);
+  });
+
+  it.each([
+    'if (flag == null) (if (flag) lookup + 1 else true) else true',
+    'val guard = flag && true; if (flag == null && guard) lookup + 1 else true',
+  ])('skips the true branch for a value narrowed to null in %s', (source) => {
+    const runtimeWithNullableFlag = {
+      ...runtime,
+      globals: { ...runtime.globals, flag: { type: ['boolean', 'null'] } },
+    } as const;
+    expect(lint(source, { runtime: runtimeWithNullableFlag })).toEqual([]);
   });
 
   it('enforces required properties and strict local lambda arity', () => {

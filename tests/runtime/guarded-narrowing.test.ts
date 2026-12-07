@@ -644,6 +644,150 @@ describe('null-guarded semantic analysis', () => {
     }
   });
 
+  it.each<[string, OpelSchema]>([
+    [
+      'oneOf',
+      {
+        oneOf: [
+          { type: 'array', items: { type: 'string' } },
+          { type: 'object', additionalProperties: false },
+        ],
+      },
+    ],
+    [
+      'type array',
+      {
+        type: ['array', 'object'],
+        items: { type: 'string' },
+        additionalProperties: false,
+      },
+    ],
+  ])(
+    'keeps null guard outcomes and list item types for mixed reads with %s',
+    (_label, items) => {
+      const runtime: OpelRuntime = {
+        globals: { items, index: { type: 'integer' } },
+      };
+      for (const index of ['0', 'index']) {
+        const source = `if (items[${index}] == null) missingNull else missingNonNull`;
+        expect(lint(source, { runtime })).toEqual([
+          expect.objectContaining({ message: 'Unknown symbol "missingNull".' }),
+          expect.objectContaining({
+            message: 'Unknown symbol "missingNonNull".',
+          }),
+        ]);
+        expect(lint(`items[${index}] - 1`, { runtime })).toEqual([
+          expect.objectContaining({
+            severity: 'error',
+            message: expect.stringContaining("Operator '-' cannot be applied"),
+          }),
+        ]);
+      }
+    }
+  );
+
+  it.each<[string, OpelSchema]>([
+    [
+      'oneOf',
+      {
+        oneOf: [
+          { type: 'array', items: { type: 'null' } },
+          { type: 'object', additionalProperties: { type: 'string' } },
+        ],
+      },
+    ],
+    [
+      'type array',
+      {
+        type: ['array', 'object'],
+        items: { type: 'null' },
+        additionalProperties: { type: 'string' },
+      },
+    ],
+  ])('includes typed map values in a mixed read with %s', (_label, items) => {
+    const runtime: OpelRuntime = {
+      globals: { items },
+      functions: {
+        acceptInteger: {
+          signatures: [
+            { parameters: [{ schema: { type: 'integer' } }], returns: true },
+          ],
+        },
+      },
+    };
+    const source = 'if (items[0] == null) missingNull else missingNonNull';
+    expect(lint(source, { runtime })).toEqual([
+      expect.objectContaining({ message: 'Unknown symbol "missingNull".' }),
+      expect.objectContaining({ message: 'Unknown symbol "missingNonNull".' }),
+    ]);
+    expect(lint('acceptInteger(items[0])', { runtime })).toEqual([
+      expect.objectContaining({
+        severity: 'error',
+        message: expect.stringContaining('Type mismatch: argument'),
+      }),
+    ]);
+  });
+
+  const optionalReadRuntime: OpelRuntime = {
+    globals: {
+      item: {
+        type: 'object',
+        properties: { detail: { type: 'string', const: 'x' } },
+        additionalProperties: false,
+      },
+      index: { type: 'integer' },
+    },
+    functions: {
+      acceptString: {
+        signatures: [
+          { parameters: [{ schema: { type: 'string' } }], returns: true },
+        ],
+      },
+    },
+  };
+
+  it.each([
+    ["val box = {'detail': item.detail};", 'box.detail'],
+    ['val box = [item.detail];', 'box[0]'],
+    ['val read = () -> item.detail;', 'read()'],
+  ])('retains the possible null read through %s', (declaration, read) => {
+    const source = `${declaration} if (${read} == null) missingNull else missingNonNull`;
+    expect(
+      diagnosticsWith('Unknown symbol', source, optionalReadRuntime)
+    ).toEqual([
+      expect.objectContaining({ message: 'Unknown symbol "missingNull".' }),
+      expect.objectContaining({ message: 'Unknown symbol "missingNonNull".' }),
+    ]);
+    expect(
+      diagnosticsWith(
+        'Type mismatch',
+        `${declaration} acceptString(${read})`,
+        optionalReadRuntime
+      )
+    ).toEqual([]);
+  });
+
+  it('tracks which list indices can read a stored null', () => {
+    const declaration = "val box = [item.detail, 'always'];";
+    const knownNonNull = `${declaration} if (box[1] == null) missing else true`;
+    expect(lint(knownNonNull, { runtime: optionalReadRuntime })).toEqual([]);
+
+    const unknownIndex = `${declaration} if (box[index] == null) missing else true`;
+    expect(lint(unknownIndex, { runtime: optionalReadRuntime })).toEqual([
+      expect.objectContaining({ message: 'Unknown symbol "missing".' }),
+    ]);
+  });
+
+  it('keeps a boxed optional discriminator reachable on inequality', () => {
+    const source =
+      "val box = {'detail': item.detail}; if (box.detail != 'x') missing else true";
+    expect(
+      diagnosticsWith('Unknown symbol', source, optionalReadRuntime)
+    ).toEqual([
+      expect.objectContaining({ message: 'Unknown symbol "missing".' }),
+    ]);
+  });
+
   it('keeps the dynamic-key warning and both null guard outcomes', () => {
     const runtime: OpelRuntime = {
       globals: {

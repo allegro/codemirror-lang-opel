@@ -19,6 +19,7 @@ type AdditionalMapEntry = {
 
 // Map value checks include all keys, while property names can only match strings.
 const MAP_EXTRA_ENTRIES = new WeakMap<object, readonly AdditionalMapEntry[]>();
+const MAP_NULLABLE_PROPERTIES = new WeakMap<object, ReadonlySet<string>>();
 
 export type SchemaResolution = {
   schema: OpelSchema;
@@ -152,7 +153,8 @@ function mapEntryValueSchema(
 export function createMapLiteralSchema(
   properties: Record<string, OpelSchema>,
   required: string[],
-  additionalEntries: AdditionalMapEntry[]
+  additionalEntries: AdditionalMapEntry[],
+  nullableProperties: ReadonlySet<string>
 ): OpelSchema {
   const schema = {
     type: 'object' as const,
@@ -163,7 +165,17 @@ export function createMapLiteralSchema(
   if (additionalEntries.some((entry) => entry.possibleNames !== undefined)) {
     MAP_EXTRA_ENTRIES.set(schema, additionalEntries);
   }
+  if (nullableProperties.size > 0) {
+    MAP_NULLABLE_PROPERTIES.set(schema, nullableProperties);
+  }
   return schema;
+}
+
+export function mapPropertyMayReadNull(
+  object: Record<string, unknown>,
+  name: string
+): boolean {
+  return MAP_NULLABLE_PROPERTIES.get(object)?.has(name) ?? false;
 }
 
 export function schemaForAdditionalProperty(

@@ -495,6 +495,102 @@ describe('runtime-compatible map keys', () => {
     );
   });
 
+  const nullableKeyRuntime: OpelRuntime = {
+    ...runtime,
+    globals: {
+      ...runtime.globals,
+      item: {
+        type: 'object',
+        properties: { tag: { type: 'string', const: 'id' } },
+      },
+      nullableKey: { type: 'string', const: 'id', nullable: true },
+      nullKey: { type: 'null' },
+    },
+  };
+
+  it.each([
+    ['an optional field', '', 'item.tag'],
+    ['an alias of an optional field', 'val key = item.tag;', 'key'],
+    ['a nullable constant', '', 'nullableKey'],
+  ])('keeps the map key optional for %s', (_description, prefix, key) => {
+    const source = `${prefix} val box = {${key}: 'value'};`;
+    expect(
+      lint(`${source} if (box.id == null) missing else acceptString(box.id)`, {
+        runtime: nullableKeyRuntime,
+      })
+    ).toEqual([
+      expect.objectContaining({
+        severity: 'error',
+        message: 'Unknown symbol "missing".',
+      }),
+    ]);
+    expect(
+      lint(`${source} acceptStringMap(box)`, { runtime: nullableKeyRuntime })
+    ).toEqual([
+      expect.objectContaining({
+        severity: 'error',
+        message: expect.stringContaining('Type mismatch'),
+      }),
+    ]);
+  });
+
+  it('requires the map key after a guard proves it is present', () => {
+    expect(
+      lint(
+        "val key = item.tag; if (key != null) acceptStringMap({key: 'value'}) else true",
+        { runtime: nullableKeyRuntime }
+      )
+    ).toEqual([]);
+  });
+
+  it('keeps the earlier value if a later entry might use a null key', () => {
+    expect(
+      lint(
+        "val box = {'id': 1, item.tag: 'value'}; if (box.id == null) missing else acceptInteger(box.id)",
+        { runtime: nullableKeyRuntime }
+      )
+    ).toEqual([
+      expect.objectContaining({
+        severity: 'error',
+        message: expect.stringContaining("argument of type 'integer | string'"),
+      }),
+    ]);
+  });
+
+  it('checks a possible null-key value even after a later entry fixes the named value', () => {
+    expect(
+      lint("acceptIntegerMap({item.tag: 'value', 'id': 1})", {
+        runtime: nullableKeyRuntime,
+      })
+    ).toEqual([
+      expect.objectContaining({
+        severity: 'error',
+        message: expect.stringContaining('Type mismatch'),
+      }),
+    ]);
+  });
+
+  it.each([
+    "acceptIntegerMap({item.tag: 'value', item.tag: 1})",
+    "acceptIntegerMap({item.tag: 'value', item['tag']: 1})",
+    "val key = item.tag; acceptIntegerMap({key: 'value', item.tag: 1})",
+    "val property = 'tag'; acceptIntegerMap({item[property]: 'value', item.tag: 1})",
+    "val property = 'tag'; val key = item[property]; acceptIntegerMap({key: 'value', item.tag: 1})",
+  ])('uses the last value for the same optional field key in %s', (source) => {
+    expect(lint(source, { runtime: nullableKeyRuntime })).toEqual([]);
+  });
+
+  it.each([
+    "acceptIntegerMap({item.tag: 'value', 'id': 1, null: 2})",
+    "val key = null; acceptIntegerMap({item.tag: 'value', 'id': 1, key: 2})",
+    "acceptIntegerMap({item.tag: 'value', 'id': 1, nullKey: 2})",
+  ])(
+    'uses the later values when both possible keys are overwritten in %s',
+    (source) => {
+      expect(lint(source, { runtime: nullableKeyRuntime })).toEqual([]);
+    }
+  );
+
   it.each([
     { name: 'another name', key: 'possibleIdKey' },
     { name: 'a number', key: 'mixedKey' },

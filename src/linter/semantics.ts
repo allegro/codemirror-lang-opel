@@ -58,6 +58,8 @@ type Value = SchemaValue & {
   // A read can produce null outside its inferred schema, such as for an absent key.
   mayReadNull?: boolean;
   path?: StablePath;
+  // A computed string can identify a repeated map key without enabling guard narrowing.
+  computedPropertyPath?: StablePath;
   propertyPath?: { parent: Value; name: string };
   condition?: {
     evaluate: (env: Environment) => ConditionResult;
@@ -671,8 +673,7 @@ function joinPropertyRoutes(
                 access.name,
                 undefined,
                 undefined,
-                ctx,
-                access.name
+                ctx
               )
             : value;
         const result = property
@@ -1228,8 +1229,7 @@ function checkAncestors(
         access.name,
         undefined,
         undefined,
-        ctx,
-        access.name
+        ctx
       );
       // Keep restrictions already present in the current scope. A raw read
       // through the narrowed ancestor can lack those property restrictions.
@@ -1492,8 +1492,7 @@ function analyzePostfixExpression(
           ctx.source.slice(dot.from, dot.to),
           field,
           env,
-          ctx,
-          ctx.source.slice(dot.from, dot.to)
+          ctx
         );
       } else {
         const expression = field.getChild(NODE.Expression);
@@ -1586,7 +1585,8 @@ function analyzePostfixExpression(
             field,
             env,
             ctx,
-            expression ? staticStringKey(expression, ctx.source) : undefined
+            !!expression &&
+              staticStringKey(expression, ctx.source) !== undefined
           );
         } else if (
           hasMap &&
@@ -1750,7 +1750,7 @@ function analyzeList(
 }
 
 type MapKeyNames = {
-  // Available only when the entire key domain is a finite set of strings.
+  // Finite string names tracked as named properties.
   names: Set<string> | undefined;
   // Undefined allows any string; a set may coexist with non-string keys.
   possibleNames: Set<string> | undefined;
@@ -1841,10 +1841,12 @@ function analyzeMap(
 ): Value {
   const entries: (MapKeyNames & {
     value: Value;
-    identity: Value | string | undefined;
+    identity: string | null | undefined;
     numericKey: string | null | undefined;
+    mayUseNullKey: boolean;
+    guaranteedName: string | undefined;
   })[] = [];
-  const lastEntryByIdentity = new Map<Value | string, number>();
+  const lastEntryByIdentity = new Map<string | null, number>();
   const pairs = map.getChild(NODE.Pairs);
   for (const pair of pairs ? pairs.getChildren(NODE.Pair) : []) {
     const key = pair.firstChild;
@@ -1866,16 +1868,38 @@ function analyzeMap(
     const name = identifier
       ? ctx.source.slice(identifier.from, identifier.to)
       : undefined;
-    const identity =
-      name === undefined ? undefined : (env.get(name)?.value ?? name);
+    const keyNames = mapKeyNames(keyValue, ctx);
+    const isNullKey =
+      keyValue.literal !== undefined
+        ? keyValue.literal === null
+        : keyNames.possibleNames?.size === 0 &&
+          valueHasOnlyTypes(keyValue, ctx.runtime, ['null']);
+    const path = keyValue.computedPropertyPath ?? keyValue.path;
+    const pathIdentity = path ? stablePathKey(path) : name;
+    const identity = isNullKey ? null : pathIdentity;
     if (identity !== undefined) {
       lastEntryByIdentity.set(identity, entries.length);
     }
+    const mayUseNullKey =
+      keyNames.names !== undefined &&
+      (!!keyValue.mayReadNull ||
+        (keyValue.literal === undefined &&
+          schemaAllowsType(
+            keyValue.schema,
+            'null',
+            schemaRootForValue(keyValue),
+            ctx.runtime
+          )));
     entries.push({
       value: { ...value, schema: propertySchema, root: propertyRoot },
-      ...mapKeyNames(keyValue, ctx),
+      ...keyNames,
       identity,
       numericKey: mapNumericKey(keyValue, ctx),
+      mayUseNullKey,
+      guaranteedName:
+        !mayUseNullKey && keyNames.names?.size === 1
+          ? keyNames.names.values().next().value
+          : undefined,
     });
   }
   // Analyze overwritten entries too, then omit them from the resulting shape.
@@ -1894,7 +1918,7 @@ function analyzeMap(
     const values: Value[] = [];
     let guaranteed = false;
     for (const entry of remaining) {
-      if (entry.names?.size === 1 && entry.names.has(name)) {
+      if (entry.guaranteedName === name) {
         values.length = 0;
         values.push(entry.value);
         guaranteed = true;
@@ -1916,19 +1940,24 @@ function analyzeMap(
       }
     }
   }
+  const lastNullEntry = remaining.findIndex((entry) => entry.identity === null);
+  // Keep the null alternative of named keys until a definite null key overwrites it.
   const additionalEntries = remaining
-    .filter((entry) => entry.names === undefined)
-    .map(({ possibleNames, numericKey, value }) => ({
-      possibleNames,
-      numericKey,
+    .filter(
+      (entry, index) =>
+        entry.names === undefined ||
+        (entry.mayUseNullKey && index > lastNullEntry)
+    )
+    .map(({ names, possibleNames, numericKey, value }) => ({
+      possibleNames: names === undefined ? possibleNames : new Set<string>(),
+      numericKey: names === undefined ? numericKey : null,
       schema: value.schema,
       root: schemaRootForValue(value),
     }));
   const literal: Record<string, unknown> = Object.create(null);
   let hasLiteral = true;
   for (const entry of remaining) {
-    const name =
-      entry.names?.size === 1 ? entry.names.values().next().value : undefined;
+    const name = entry.guaranteedName;
     if (name === undefined || entry.value.literal === undefined) {
       hasLiteral = false;
     } else {
@@ -3089,22 +3118,24 @@ function resolvePropertyAccess(
   node: SyntaxNode | undefined,
   env: Environment | undefined,
   ctx: SemanticContext,
-  stableName?: string
+  canNarrow = true
 ): Value {
   if (receiver.error || (receiver.schema === true && !receiver.mayReadNull)) {
     return withPropertyPath(
       receiver,
       { schema: ANY_VALUE_SCHEMA },
-      stableName,
-      env
+      name,
+      env,
+      canNarrow
     );
   }
   if (!receiver.mayReadNull && isImpossibleValue(receiver, ctx)) {
     return withPropertyPath(
       receiver,
       { schema: NO_VALUES_SCHEMA, root: schemaRootForValue(receiver) },
-      stableName,
-      env
+      name,
+      env,
+      canNarrow
     );
   }
   const supports: Value[] = [];
@@ -3228,8 +3259,9 @@ function resolvePropertyAccess(
     return withPropertyPath(
       receiver,
       { schema: ANY_VALUE_SCHEMA, mayReadNull: receiver.mayReadNull },
-      stableName,
-      env
+      name,
+      env,
+      canNarrow
     );
   }
   const callable = supports.length === 1 ? supports[0].callable : undefined;
@@ -3245,22 +3277,32 @@ function resolvePropertyAccess(
       error,
       ...(callable ? { callable } : {}),
     },
-    stableName,
-    env
+    name,
+    env,
+    canNarrow
   );
 }
 
 function withPropertyPath(
   receiver: Value,
   property: Value,
-  name: string | undefined,
-  env: Environment | undefined
+  name: string,
+  env: Environment | undefined,
+  canNarrow: boolean
 ): Value {
-  if (name === undefined || !receiver.path) {
-    return property;
+  const origin =
+    receiver.computedPropertyPath ?? (canNarrow ? undefined : receiver.path);
+  const computedPropertyPath = origin
+    ? { root: origin.root, segments: [...origin.segments, name] }
+    : undefined;
+  if (!canNarrow || !receiver.path) {
+    return computedPropertyPath
+      ? { ...property, computedPropertyPath }
+      : property;
   }
   const value: Value = {
     ...property,
+    computedPropertyPath,
     path: {
       root: receiver.path.root,
       segments: [...receiver.path.segments, name],
@@ -3320,8 +3362,7 @@ function valueInScope(
     property.name,
     undefined,
     env,
-    ctx,
-    property.name
+    ctx
   );
   return value.error
     ? { ...projected, mayReadNull: false, error: true }

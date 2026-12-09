@@ -1198,7 +1198,14 @@ describe('runtime-aware semantics', () => {
       signatures: [{ parameters: [], returns: { type: 'integer' } }],
     } as const;
     const arithmeticRuntime = {
-      globals: { callback: { $ref: 'Callback' }, unknownValue: true },
+      globals: {
+        callbacks: {
+          type: 'object',
+          properties: { callback: { $ref: 'Callback' } },
+          required: ['callback'],
+        },
+        unknownValue: true,
+      },
       schemas: { Callback: { callable: sketch } },
       functions: { sketch },
     } as const;
@@ -1212,7 +1219,7 @@ describe('runtime-aware semantics', () => {
       ['sketch - unknownValue', '-'],
       ['val draw = sketch; draw - 2', '-'],
       ['val identity = x -> x; identity + 2', '+'],
-      ['callback - 2', '-'],
+      ['callbacks.callback - 2', '-'],
       ['-sketch', '-'],
     ])('rejects %s', (source, operator) => {
       const diagnostics = lint(source, options).filter(

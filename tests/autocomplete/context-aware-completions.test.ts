@@ -85,6 +85,13 @@ user.na`);
     expect(result?.options).toHaveLength(0);
   });
 
+  it.each(['data[│]', 'data[ind│]', 'data[│'])(
+    'suggests names inside bracket access at %s',
+    async (access) => {
+      expect(await labels(`val index = 1; ${access}`)).toContain('index');
+    }
+  );
+
   it('suggests parameters and local declarations inside a lambda body', async () => {
     expect(await labels('item -> it│')).toContain('item');
     expect(await labels('(item, index) -> { val local = 1; │ }')).toEqual(

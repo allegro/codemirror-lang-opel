@@ -43,8 +43,6 @@ export function opelCompletions(runtimeContext: RuntimeContext) {
     const tree = syntaxTree(context.state);
     const nodeBefore = tree.resolveInner(context.pos, -1);
 
-    // Check context to determine what to suggest
-    const parent = nodeBefore.parent;
     let charBeforeWord: string | null = null;
     for (let i = word.from - 1; i >= 0; i--) {
       const char = context.state.sliceDoc(i, i + 1);
@@ -53,14 +51,7 @@ export function opelCompletions(runtimeContext: RuntimeContext) {
         break;
       }
     }
-    const isAfterDot =
-      charBeforeWord === '.' ||
-      nodeBefore.name === NODE.Dot ||
-      parent?.name === NODE.PostfixExpression ||
-      parent?.name === NODE.FieldAccess ||
-      parent?.name === NODE.MethodCall;
-
-    if (isAfterDot) {
+    if (charBeforeWord === '.' || nodeBefore.name === NODE.Dot) {
       return {
         from: word.from,
         options: [],

@@ -130,7 +130,7 @@ For union receivers, the linter checks method availability and arguments separat
 
 Calls on resolved values with unknown callability remain permissive; known non-callable values produce errors. Precise signatures are not inferred for functions returned by lambdas or selected by conditionals. Unary `-` on numeric literals and `!` on boolean literals retain their calculated results; other arithmetic uses type inference without constant folding.
 
-Non-array `enum` values and invalid callable definitions nested in schemas are configuration errors. They are reported through `onRuntimeIssues` during setup and disable the entire runtime snapshot.
+Declare global functions in `runtime.functions`. Callable global schemas, including those reached through a reference, are configuration errors. Non-array `enum` values and invalid callable definitions nested in schemas also cause configuration errors. These errors are reported through `onRuntimeIssues` during setup and disable the entire runtime snapshot.
 
 Schema validation allows recursive `$ref` properties but rejects paths deeper than 128 schema objects. Compatibility comparisons beyond 128 distinct recursive pairs are treated as unknown.
 

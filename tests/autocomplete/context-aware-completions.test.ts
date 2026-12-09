@@ -69,6 +69,14 @@ us`);
     );
   });
 
+  it('omits a variable that matches the whole identifier under the caret', async () => {
+    const options = await labels(
+      'val context = 1; val continuation = 2; con│text'
+    );
+    expect(options).not.toContain('context');
+    expect(options).toContain('continuation');
+  });
+
   it('does not suggest global completions after dot access', async () => {
     const result = await complete(`val user = 'alice';
 user.`);
@@ -377,10 +385,12 @@ describe('runtime function completions', () => {
 
   it.each([
     ['ske│', 'sketch(│)'],
+    ['sketch│', 'sketch(│)'],
     ['val draw = ske│; draw', 'val draw = sketch(│); draw'],
     ['ske│(1)', 'sketch(│1)'],
     ['ske│()', 'sketch(│)'],
-    ['ske│tch(1)', 'sketch(│1)'],
+    ['ske│Outline', 'sketchOutline(│)'],
+    ['ske│Outline(1)', 'sketchOutline(│1)'],
     ['outer(ske│)', 'outer(sketch(│))'],
   ])(
     'applies the correct function at %s with the caret in its call',
@@ -398,12 +408,19 @@ describe('runtime function completions', () => {
     }
   );
 
+  it.each(['ske│tch', 'ske│tch(1)'])(
+    'omits a function that matches the whole identifier at %s',
+    async (input) => {
+      expect(await labels(input, support)).not.toContain('sketch');
+    }
+  );
+
   it.each([
     { input: "'ske│'", expected: "'sketch'", extensions: support },
     { input: "'ske│", expected: "'sketch", extensions: support },
     {
-      input: 'val ske│tch = 1; sketch',
-      expected: 'val sketch = 1; sketch',
+      input: 'val ske│Outline = 1; sketchOutline',
+      expected: 'val sketchOutline = 1; sketchOutline',
       extensions: support,
     },
     {

@@ -58,10 +58,13 @@ export function opelCompletions(runtimeContext: RuntimeContext) {
       };
     }
 
+    const source = context.state.doc.toString();
+    const suffix = /^[\w$]+/.exec(source.slice(word.to))?.[0];
+    const existingName = suffix ? word.text + suffix : undefined;
     return withIsolatedSchemaRoots(() => {
       const bindings = visibleBindingsAt(
         tree,
-        context.state.doc.toString(),
+        source,
         context.pos,
         runtimeContext
       );
@@ -83,7 +86,7 @@ export function opelCompletions(runtimeContext: RuntimeContext) {
           ...OPEL_KEYWORD_COMPLETIONS,
           ...localCompletions,
           ...runtimeCompletions.filter(({ label }) => !bindings.has(label)),
-        ],
+        ].filter(({ label }) => label !== existingName),
       };
     });
   };
@@ -232,16 +235,21 @@ function insertFunctionCall(
       return { range };
     }
 
-    const tail = /^([\w$]*)(\s*\()?/.exec(state.sliceDoc(end));
-    const trailingName = tail?.[1] ?? '';
+    const tail = /^([\w$]*)(\s*\()?/.exec(source.slice(end));
+    const suffixLength = tail?.[1].length ?? 0;
     const opening = tail?.[2];
     const call = canInsertCall(source, tree, end);
-    const insert =
-      call && !opening ? `${completion.label}()` : completion.label;
+    const changes = [{ from: start, to: end, insert: completion.label }];
+    if (call && !opening) {
+      const nameEnd = end + suffixLength;
+      changes.push({ from: nameEnd, to: nameEnd, insert: '()' });
+    }
     return {
-      changes: { from: start, to: end + trailingName.length, insert },
+      changes,
       range: EditorSelection.cursor(
-        start + completion.label.length + (call ? (opening?.length ?? 1) : 0)
+        start +
+          completion.label.length +
+          (call ? suffixLength + (opening?.length ?? 1) : 0)
       ),
     };
   });

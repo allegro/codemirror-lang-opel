@@ -8,7 +8,7 @@ const meta: Meta = {
 };
 export default meta;
 
-const userRuntime: OpelRuntime = {
+const userRuntime = {
   globals: {
     user: {
       type: 'object',
@@ -20,7 +20,7 @@ const userRuntime: OpelRuntime = {
       additionalProperties: false,
     },
   },
-};
+} satisfies OpelRuntime;
 
 export const GlobalObject: StoryObj = {
   name: 'Global object schema',
@@ -65,6 +65,37 @@ export const Methods: StoryObj = {
       methods: {
         string: {
           length: {
+            signatures: [{ parameters: [], returns: { type: 'integer' } }],
+          },
+        },
+      },
+    },
+  }),
+};
+
+export const SymbolHover: StoryObj = {
+  name: 'Symbol hover',
+  ...createEditorStory({
+    doc: 'val profile = lookup(viewerId);\nprofile.name.length()',
+    enableLinter: false,
+    runtime: {
+      globals: { viewerId: { type: 'integer', description: 'The current user ID.' } },
+      functions: {
+        lookup: {
+          description: 'Looks up a profile by ID.',
+          signatures: [
+            {
+              parameters: [{ name: 'id', schema: { type: 'integer' } }],
+              returns: { $ref: 'Profile' },
+            },
+          ],
+        },
+      },
+      schemas: { Profile: userRuntime.globals.user },
+      methods: {
+        string: {
+          length: {
+            description: 'Counts the characters in a string.',
             signatures: [{ parameters: [], returns: { type: 'integer' } }],
           },
         },

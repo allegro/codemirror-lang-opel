@@ -8,15 +8,14 @@ import type {
   CompletionContext,
   CompletionResult,
 } from '@codemirror/autocomplete';
-import {
-  completionSchemaDescription,
-  visibleBindingsAt,
-} from '../linter/semantics';
-import {
-  resolveSchemaReference,
-  withIsolatedSchemaRoots,
-} from '../linter/schema';
+import { visibleBindingsAt } from '../linter/semantics';
+import { withIsolatedSchemaRoots } from '../linter/schema';
 import type { RuntimeContext } from '../runtime';
+import {
+  callableDetails,
+  deprecationNotice,
+  schemaMetadata,
+} from '../symbol-details';
 import { OPEL_KEYWORD_COMPLETIONS } from '../syntax/constants';
 import { OPEL_NODE_NAMES as NODE } from '../syntax/nodes';
 import type { OpelCallable, OpelRuntime, OpelSchema } from '../types';
@@ -96,33 +95,12 @@ function variableCompletion(
   return { label, type: 'variable', ...options };
 }
 
-function deprecationNotice(deprecated: OpelCallable['deprecated']) {
-  if (!deprecated) {
-    return undefined;
-  }
-  return typeof deprecated === 'string'
-    ? `Deprecated: ${deprecated}`
-    : 'Deprecated';
-}
-
 function globalCompletion(
   name: string,
   schema: OpelSchema,
   runtime: OpelRuntime
 ): Completion {
-  let description: string | undefined;
-  let deprecated: OpelCallable['deprecated'];
-  // Use this schema's description and deprecation first.
-  // Follow references to fill in either value if it is missing.
-  resolveSchemaReference(schema, schema, runtime, {
-    readOnly: true,
-    visit(current) {
-      if (typeof current !== 'boolean') {
-        description ??= current.description;
-        deprecated ??= current.deprecated;
-      }
-    },
-  });
+  const { description, deprecated } = schemaMetadata(schema, runtime);
 
   return variableCompletion(name, {
     detail: deprecated ? 'Deprecated' : 'runtime global',
@@ -148,26 +126,7 @@ function functionCompletion(
     type: 'function',
     detail: deprecated ? 'Deprecated' : undefined,
     get info() {
-      info ??= [
-        ...callable.signatures.map((signature) => {
-          const parameters = signature.parameters.map(
-            ({ name, schema, optional }) => {
-              const type = completionSchemaDescription(schema, runtime);
-              if (typeof name === 'string' && name) {
-                return `${name}${optional ? '?' : ''}: ${type}`;
-              }
-              return optional ? `[${type}]` : type;
-            }
-          );
-          const text = `${name}(${parameters.join(', ')}): ${completionSchemaDescription(signature.returns, runtime, signature)}`;
-          const notice = deprecationNotice(signature.deprecated);
-          return notice ? `${text} (${notice})` : text;
-        }),
-        callable.description,
-        deprecationNotice(callable.deprecated),
-      ]
-        .filter(Boolean)
-        .join('\n');
+      info ??= callableDetails(name, callable, runtime).join('\n');
       return info || undefined;
     },
     apply: insertFunctionCall,

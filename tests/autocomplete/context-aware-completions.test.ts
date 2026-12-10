@@ -318,6 +318,10 @@ describe('runtime function completions', () => {
     schemas: {
       ...geometryRuntime.schemas,
       Alias: { $ref: 'Shape', description: 'Alias description' },
+      ShapeList: {
+        $ref: '#/$defs/Entries',
+        $defs: { Entries: { type: 'array', items: { $ref: 'Shape' } } },
+      },
       Shape: {
         ...geometryRuntime.schemas.Shape,
         deprecated: 'Use Vector',
@@ -325,6 +329,14 @@ describe('runtime function completions', () => {
     },
     functions: {
       ...geometryRuntime.functions,
+      sketchBatch: {
+        signatures: [
+          {
+            parameters: [{ name: 'shape', schema: { $ref: 'Shape' } }],
+            returns: { $ref: 'ShapeList' },
+          },
+        ],
+      },
       sketch: {
         ...geometryRuntime.functions.sketch,
         signatures: [
@@ -371,7 +383,7 @@ describe('runtime function completions', () => {
     expect(sketches?.[0]).toMatchObject({
       type: 'function',
       info: [
-        'sketch(preset: 1 | 2): Shape',
+        'sketch(preset: 1 | 2): Shape (null | object)',
         'sketch(description: string): unknown',
         'sketch(filled: boolean, label?: string, [number]): unknown (Deprecated: Use a preset number)',
         'Draws <shape>.',
@@ -390,6 +402,13 @@ describe('runtime function completions', () => {
       detail: 'Deprecated',
       info: 'deprecatedSignature(): unknown (Deprecated)',
     });
+  });
+
+  it('resolves the base type of a named return through a local reference', async () => {
+    const options = (await complete('sketchB│', support))?.options;
+    expect(options?.find(({ label }) => label === 'sketchBatch')?.info).toBe(
+      'sketchBatch(shape: Shape): ShapeList (array)'
+    );
   });
 
   it('shows globals’ resolved types, closest descriptions and inherited deprecation', async () => {
@@ -413,7 +432,9 @@ describe('runtime function completions', () => {
     const alias = await complete('val draw = sketch; if (true) dr│', support);
     expect(alias?.options.find(({ label }) => label === 'draw')).toMatchObject({
       type: 'function',
-      info: expect.stringContaining('draw(preset: 1 | 2): Shape'),
+      info: expect.stringContaining(
+        'draw(preset: 1 | 2): Shape (null | object)'
+      ),
     });
     const shadow = await complete('val sketch = 1; ske│', support);
     expect(shadow?.options.filter(({ label }) => label === 'sketch')).toEqual([

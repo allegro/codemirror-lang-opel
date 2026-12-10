@@ -30,6 +30,7 @@ import {
   resolveSchemaReference,
   resolveSchemaVariants,
   getSchemaTypes,
+  withIsolatedSchemaRoots,
   schemaAllowsType,
   valueType,
   matchingPatternProperties,
@@ -2398,7 +2399,28 @@ function quoted(value: unknown): string {
   return typeof value === 'string' ? JSON.stringify(value) : String(value);
 }
 
-// Show compositions directly in completions without expanding intersections.
+export function completionBaseType(
+  {
+    schema,
+    root = schema,
+    mayReadNull,
+  }: { schema: OpelSchema; root?: OpelSchema; mayReadNull?: boolean },
+  runtime: OpelRuntime
+): string {
+  const types = getSchemaTypes(schema, root, runtime);
+  if (types.length === 0) {
+    return 'unknown';
+  }
+  if (mayReadNull && !types.includes('null')) {
+    types.push('null');
+  }
+  return types
+    .filter((type) => type !== 'never' || types.length === 1)
+    .sort()
+    .join(' | ');
+}
+
+// Show inline compositions without expanding intersections.
 export function completionSchemaDescription(
   schema: OpelSchema,
   runtime: OpelRuntime,
@@ -2406,10 +2428,27 @@ export function completionSchemaDescription(
 ): string {
   const root =
     (returnSignature && LAMBDA_RETURN_ROOTS.get(returnSignature)) ?? schema;
-  return (
-    schemaDisplayName(schema, runtime) ??
-    schemaDescription(schema, root, runtime, new Set(), { remaining: 128 })
+  const name = schemaDisplayName(schema, runtime);
+  if (name === undefined) {
+    return schemaDescription(schema, root, runtime, new Set(), {
+      remaining: 128,
+    });
+  }
+  if (!returnSignature) {
+    return name;
+  }
+
+  const type = withIsolatedSchemaRoots(() =>
+    completionBaseType(
+      {
+        schema,
+        root,
+        mayReadNull: LAMBDA_RETURN_MAY_READ_NULL.has(returnSignature),
+      },
+      runtime
+    )
   );
+  return `${name} (${type})`;
 }
 
 // Keep cycle detection local to each path.

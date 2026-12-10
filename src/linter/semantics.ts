@@ -41,8 +41,8 @@ const EXPRESSION_NODES = new Set<string>([
   NODE.AndExpression,
   NODE.EqualityExpression,
   NODE.RelationalExpression,
-  NODE.AdditiveExpression,
-  NODE.MultiplyExpression,
+  NODE.AdditionSubtractionExpression,
+  NODE.MultiplicationDivisionExpression,
   NODE.UnaryExpression,
   NODE.Primary,
   NODE.Atom,
@@ -1996,11 +1996,18 @@ function analyzeOperators(
   }
   if (parts.length > 0) {
     const values = parts.map((part) => analyzeExpression(part, env, ctx));
-    const isAdditive = node.name === NODE.AdditiveExpression;
+    const isAdditionSubtraction =
+      node.name === NODE.AdditionSubtractionExpression;
     const hasAddition =
-      isAdditive && node.getChildren(NODE.Plus).length > 0;
+      isAdditionSubtraction && node.getChildren(NODE.Plus).length > 0;
     const hasSubtraction =
-      isAdditive && node.getChildren(NODE.Minus).length > 0;
+      isAdditionSubtraction && node.getChildren(NODE.Minus).length > 0;
+    const isMultiplicationDivision =
+      node.name === NODE.MultiplicationDivisionExpression;
+    const hasMultiplication =
+      isMultiplicationDivision && node.getChildren(NODE.Multiply).length > 0;
+    const hasDivision =
+      isMultiplicationDivision && node.getChildren(NODE.Divide).length > 0;
     if (node.name === NODE.RelationalExpression) {
       const operators = [
         ...node.getChildren(NODE.GreaterThan),
@@ -2036,8 +2043,8 @@ function analyzeOperators(
       }
     }
     if (
-      node.name === NODE.AdditiveExpression ||
-      node.name === NODE.MultiplyExpression
+      isAdditionSubtraction ||
+      isMultiplicationDivision
     ) {
       if (validateArithmeticOperands(node, values, ctx)) {
         return { schema: ANY_VALUE_SCHEMA, error: true };
@@ -2056,7 +2063,7 @@ function analyzeOperators(
       }
     }
     if (
-      (hasAddition || hasSubtraction) &&
+      (hasAddition || hasSubtraction || (hasMultiplication && !hasDivision)) &&
       allOperandsAreIntegers(values, ctx.runtime)
     ) {
       return { schema: { type: 'integer' } };
@@ -2064,9 +2071,8 @@ function analyzeOperators(
     if (
       hasAddition ||
       hasSubtraction ||
-      (node.name === NODE.MultiplyExpression &&
-        (node.getChildren(NODE.Multiply).length > 0 ||
-          node.getChildren(NODE.Divide).length > 0))
+      hasMultiplication ||
+      hasDivision
     ) {
       return { schema: { type: 'number' } };
     }

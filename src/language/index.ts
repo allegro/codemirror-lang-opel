@@ -34,8 +34,8 @@ export const opelLanguage = LRLanguage.define({
         // Add indentation for complex expressions
         [NODE.OrExpression]: continuedIndent(),
         [NODE.AndExpression]: continuedIndent(),
-        [NODE.AdditiveExpression]: continuedIndent(),
-        [NODE.MultiplyExpression]: continuedIndent(),
+        [NODE.AdditionSubtractionExpression]: continuedIndent(),
+        [NODE.MultiplicationDivisionExpression]: continuedIndent(),
       }),
       foldNodeProp.add({
         // OPEL structures that can be folded

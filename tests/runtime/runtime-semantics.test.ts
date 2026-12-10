@@ -1189,7 +1189,7 @@ describe('runtime-aware semantics', () => {
     ).toBe(true);
   });
 
-  it('preserves integer addition and subtraction for integer parameters', () => {
+  it('preserves integer addition, subtraction, and multiplication for integer parameters', () => {
     expect(
       lint(
         "val text = 'sample'; substr(text, text.length() - 3)",
@@ -1202,10 +1202,16 @@ describe('runtime-aware semantics', () => {
         integerSubstrOptions
       )
     ).toEqual([]);
+    expect(
+      lint(
+        "val text = 'sample'; substr(text, text.length() * 3)",
+        integerSubstrOptions
+      )
+    ).toEqual([]);
   });
 
-  it('rejects fractional addition and subtraction for integer parameters', () => {
-    for (const operator of ['-', '+']) {
+  it('rejects fractional results and division for integer parameters', () => {
+    for (const operator of ['-', '+', '*', '/']) {
       const fractionalStart = lint(
         `val text = 'sample'; substr(text, text.length() ${operator} 3.5)`,
         integerSubstrOptions
@@ -1215,6 +1221,15 @@ describe('runtime-aware semantics', () => {
         'not assignable to parameter of type \'integer\''
       );
     }
+
+    const dividedStart = lint(
+      "val text = 'sample'; substr(text, text.length() / 3)",
+      integerSubstrOptions
+    );
+    expect(dividedStart).toHaveLength(1);
+    expect(dividedStart[0].message).toContain(
+      'not assignable to parameter of type \'integer\''
+    );
   });
 
   it('reports arithmetic applied to booleans on either side', () => {

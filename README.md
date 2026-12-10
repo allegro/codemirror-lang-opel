@@ -116,6 +116,8 @@ const extensions = opelExtensions({
 
 Use `[opel({ runtime })]` with `opel` imported from the package to offer runtime autocompletion in an editor with lint disabled.
 
+After a dot, autocomplete suggests fields and methods shared by the value’s possible non-null types. Selecting a method inserts a call. Fields that need quoting are inserted as bracket reads, such as `labels['x-axis']`.
+
 The named receiver above makes these expressions type-check:
 
 ```text

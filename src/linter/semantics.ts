@@ -22,7 +22,9 @@ import {
   schemaRootFor,
   createUnionSchema,
   createMapLiteralSchema,
+  mapPropertyMayReadNull,
   schemaForAdditionalProperty,
+  schemaForNumericMapKey,
   combineSchemaValues,
   resolveSchemaVariants,
   getSchemaTypes,
@@ -31,8 +33,9 @@ import {
   matchingPatternProperties,
   literalEqual,
 } from './schema';
+import type { SchemaResolution } from './schema';
 
-const EXPRESSION_NODES = new Set([
+const EXPRESSION_NODES = new Set<string>([
   NODE.Expression,
   NODE.OrExpression,
   NODE.AndExpression,
@@ -46,9 +49,57 @@ const EXPRESSION_NODES = new Set([
   NODE.PostfixExpression,
 ]);
 
-// Unknown and impossible use schema true/false; undefined literal means unavailable.
-// Error marks an already-reported failure for dependent diagnostic suppression.
-type Value = SchemaValue & { callable?: OpelCallable; error?: boolean };
+// Unknown and impossible values use ANY_VALUE_SCHEMA and NO_VALUES_SCHEMA.
+// Undefined literals are unavailable; errors suppress dependent diagnostics.
+type StablePath = { root: string; segments: string[] };
+type Value = SchemaValue & {
+  callable?: OpelCallable;
+  error?: boolean;
+  // A read can produce null outside its inferred schema, such as for an absent key.
+  mayReadNull?: boolean;
+  path?: StablePath;
+  // A computed string can identify a repeated map key without enabling guard narrowing.
+  computedPropertyPath?: StablePath;
+  propertyPath?: { parent: Value; name: string };
+  condition?: {
+    evaluate: (env: Environment) => ConditionResult;
+    negated?: boolean;
+  };
+  numericText?: string;
+};
+
+type NarrowedSchema = {
+  schema: OpelSchema;
+  root: OpelSchema;
+  mayReadNull?: boolean;
+};
+type ReplayBudget = { remaining: number };
+const UNREFINED_PROPERTY = Symbol('unrefined property');
+type ReplayResult = NarrowedSchema | typeof UNREFINED_PROPERTY | undefined;
+type NarrowingReplay = (
+  value: Value,
+  budget: ReplayBudget,
+  useSnapshot: boolean
+) => ReplayResult;
+type PropertyRefinement = {
+  parent?: NarrowedSchema;
+  dependsOnHigherAncestors?: boolean;
+  replay: NarrowingReplay;
+};
+type NarrowedValue = NarrowedSchema & {
+  path: StablePath;
+  conditional?: boolean;
+  recheck?: NarrowingReplay;
+  property?: PropertyRefinement;
+};
+// Schema refinements keyed by the stable paths they apply to.
+type PathNarrowings = ReadonlyMap<string, NarrowedValue>;
+type ConditionResult = {
+  canBeTrue: boolean;
+  canBeFalse: boolean;
+  whenTrue: PathNarrowings;
+  whenFalse: PathNarrowings;
+};
 
 type Binding = {
   name: string;
@@ -60,10 +111,93 @@ type Binding = {
 };
 
 type Environment = Map<string, Binding>;
+// Each analysis uses fresh environments, so branch refinements stay editor-local.
+const ENVIRONMENT_NARROWINGS = new WeakMap<Environment, PathNarrowings>();
+
+// Boolean schemas: true accepts any value; false accepts no values.
+const ANY_VALUE_SCHEMA = true;
+const NO_VALUES_SCHEMA = false;
+const NULL_VALUE_SCHEMA: OpelSchema = { type: 'null' };
+// Inferred containers and lambdas keep guard information alongside their types.
+const NULLABLE_LIST_INDICES = new WeakMap<object, ReadonlySet<number>>();
+const LAMBDA_RETURN_MAY_READ_NULL = new WeakSet<OpelSignature>();
+const MAX_SAVED_GUARD_REPLAYS = 128;
+const MAX_PROPERTY_REFINEMENT_STEPS = 128;
+
+function createEnvironment(
+  bindings?: Iterable<readonly [string, Binding]>,
+  narrowings: PathNarrowings = new Map()
+): Environment {
+  const environment = new Map(bindings) as Environment;
+  ENVIRONMENT_NARROWINGS.set(environment, narrowings);
+  return environment;
+}
+
+function environmentNarrowings(env: Environment): PathNarrowings {
+  let narrowings = ENVIRONMENT_NARROWINGS.get(env);
+  if (!narrowings) {
+    narrowings = new Map();
+    ENVIRONMENT_NARROWINGS.set(env, narrowings);
+  }
+  return narrowings;
+}
+
+function cloneEnvironment(
+  env: Environment,
+  narrowings = environmentNarrowings(env)
+) {
+  return createEnvironment(env, narrowings);
+}
+
+function stablePathKey(path: StablePath): string {
+  return JSON.stringify([path.root, ...path.segments]);
+}
 
 // Derived values resolve local references against the document that introduced them.
 function schemaRootForValue(value: Value): OpelSchema {
   return value.root ?? value.schema;
+}
+
+// A definite type requires evidence from every possible alternative.
+function valueHasOnlyTypes(
+  value: Value,
+  runtime: OpelRuntime,
+  allowedTypes: readonly string[]
+): boolean {
+  if (value.mayReadNull && !allowedTypes.includes('null')) {
+    return false;
+  }
+  const possible = resolveSchemaVariants(
+    value.schema,
+    schemaRootForValue(value),
+    runtime
+  ).filter((variant) => variant.schema !== false);
+  return (
+    (!!value.mayReadNull || possible.length > 0) &&
+    possible.every((variant) => {
+      const types = getSchemaTypes(variant.schema, variant.root, runtime);
+      return (
+        types.length > 0 && types.every((type) => allowedTypes.includes(type))
+      );
+    })
+  );
+}
+
+function narrowingSchema(value: Value): NarrowedSchema {
+  return {
+    schema: value.schema,
+    root: schemaRootForValue(value),
+    mayReadNull: value.mayReadNull,
+  };
+}
+
+function withNarrowedSchema(value: Value, narrowed: NarrowedSchema): Value {
+  return {
+    ...value,
+    ...narrowingSchema(narrowed),
+    callable:
+      narrowed.schema === NULL_VALUE_SCHEMA ? undefined : value.callable,
+  };
 }
 
 type SemanticContext = {
@@ -72,6 +206,7 @@ type SemanticContext = {
   diagnostics: Diagnostic[];
   deprecated: Set<string>;
   suppressUnknownIdentifierAt: ReadonlySet<number>;
+  remainingGuardReplays: number;
 };
 
 function isImpossibleValue(value: Value, ctx: SemanticContext): boolean {
@@ -100,10 +235,11 @@ export function analyzeRuntimeSemantics(
     deprecated: new Set(),
     suppressUnknownIdentifierAt:
       options.suppressUnknownIdentifierAt ?? new Set(),
+    remainingGuardReplays: MAX_SAVED_GUARD_REPLAYS,
   };
   const body = tree.getChild(NODE.Body);
   if (body) {
-    analyzeScopeBody(body, new Map(), ctx);
+    analyzeScopeBody(body, createEnvironment(), ctx);
   }
   return ctx.diagnostics;
 }
@@ -122,11 +258,17 @@ function analyzeScopeBody(
         .getChild(NODE.VariableName)
         ?.getChild(NODE.Identifier);
       const expression = declaration.getChild(NODE.Expression);
-      const value = expression
+      let value = expression
         ? analyzeExpression(expression, env, ctx)
-        : { schema: true };
+        : { schema: ANY_VALUE_SCHEMA };
       if (nameNode) {
         const name = ctx.source.slice(nameNode.from, nameNode.to);
+        value = value.path
+          ? value
+          : {
+              ...value,
+              path: { root: `binding:${nameNode.from}`, segments: [] },
+            };
         const isRuntimeGlobal = Object.prototype.hasOwnProperty.call(
           ctx.runtime.globals ?? {},
           name
@@ -161,7 +303,7 @@ function analyzeScopeBody(
   const expression = body.getChild(NODE.Expression);
   const result = expression
     ? analyzeExpression(expression, env, ctx)
-    : { schema: true };
+    : { schema: ANY_VALUE_SCHEMA };
   addUnusedBindingDiagnostics(bindings, ctx);
   return result;
 }
@@ -204,7 +346,9 @@ function analyzeExpression(
         return analyzeExpression(postfixExpression, env, ctx);
       }
       const atom = node.getChild(NODE.Atom);
-      return atom ? analyzeExpression(atom, env, ctx) : { schema: true };
+      return atom
+        ? analyzeExpression(atom, env, ctx)
+        : { schema: ANY_VALUE_SCHEMA };
     }
     case NODE.Atom:
       return analyzeAtom(node, env, ctx);
@@ -216,6 +360,9 @@ function analyzeExpression(
         return {
           schema: { type: valueType(literal.value) as OpelPrimitive },
           literal: literal.value,
+          ...(node.name === NODE.Number
+            ? { numericText: ctx.source.slice(node.from, node.to) }
+            : {}),
         };
       }
       break;
@@ -223,13 +370,13 @@ function analyzeExpression(
     case NODE.BlockExpression: {
       const body = node.getChild(NODE.Body);
       return body
-        ? analyzeScopeBody(body, new Map(env), ctx)
-        : { schema: true };
+        ? analyzeScopeBody(body, cloneEnvironment(env), ctx)
+        : { schema: ANY_VALUE_SCHEMA };
     }
     case NODE.FunctionBody:
       return node.firstChild
         ? analyzeExpression(node.firstChild, env, ctx)
-        : { schema: true };
+        : { schema: ANY_VALUE_SCHEMA };
     case NODE.UnaryExpression:
       return analyzeUnary(node, env, ctx);
   }
@@ -243,59 +390,991 @@ function analyzeUnary(
 ): Value {
   const operand: Value = node.lastChild
     ? analyzeExpression(node.lastChild, env, ctx)
-    : { schema: true };
-  const operator = node.firstChild?.name;
-  if (operator !== NODE.Not && operator !== NODE.Minus) {
+    : { schema: ANY_VALUE_SCHEMA };
+  const operator = node.firstChild;
+  if (operator?.name !== NODE.Not && operator?.name !== NODE.Minus) {
     return operand;
   }
-  let literal: unknown;
-  let schema: OpelSchema = true;
-  if (operator === NODE.Not) {
-    schema = { type: 'boolean' };
-    if (typeof operand.literal === 'boolean') {
-      literal = !operand.literal;
-    }
-  } else if (typeof operand.literal === 'number') {
-    literal = -operand.literal;
-    schema = { type: valueType(literal) as OpelPrimitive };
-  } else {
-    const types = getSchemaTypes(
-      operand.schema,
-      schemaRootForValue(operand),
-      ctx.runtime
-    );
-    if (
-      types.length > 0 &&
-      types.every((type) => type === 'integer' || type === 'number')
-    ) {
-      schema = {
-        type: types.every((type) => type === 'integer') ? 'integer' : 'number',
-      };
-    }
+  const invalidFunction = hasInvalidFunctionOperand([operand], ctx.runtime);
+  if (invalidFunction) {
+    addInvalidFunctionOperandDiagnostic(operator, ctx);
   }
-  return { schema, literal, error: operand.error };
+  if (operator.name === NODE.Not) {
+    const condition = operand.condition;
+    return {
+      schema: { type: 'boolean' },
+      literal:
+        typeof operand.literal === 'boolean' ? !operand.literal : undefined,
+      error: invalidFunction || operand.error,
+      condition: condition
+        ? { evaluate: condition.evaluate, negated: !condition.negated }
+        : undefined,
+    };
+  }
+  if (invalidFunction) {
+    return { schema: ANY_VALUE_SCHEMA, error: true };
+  }
+  if (typeof operand.literal === 'number') {
+    const literal = -operand.literal;
+    return {
+      schema: { type: valueType(literal) as OpelPrimitive },
+      literal,
+      error: operand.error,
+      numericText: operand.numericText ? `-${operand.numericText}` : undefined,
+    };
+  }
+  let schema: OpelSchema = true;
+  const types = getSchemaTypes(
+    operand.schema,
+    schemaRootForValue(operand),
+    ctx.runtime
+  );
+  if (
+    types.length > 0 &&
+    types.every((type) => type === 'integer' || type === 'number')
+  ) {
+    schema = {
+      type: types.every((type) => type === 'integer') ? 'integer' : 'number',
+    };
+  }
+  return { schema, error: operand.error };
 }
 
-// Both branches are checked, without condition-based narrowing.
 function analyzeConditional(
   node: SyntaxNode,
   env: Environment,
   ctx: SemanticContext
 ): Value {
-  const branches = node.getChildren(NODE.Expression);
-  if (branches.length >= 3) {
-    analyzeExpression(branches[0], env, ctx);
-    const values = branches
-      .slice(1, 3)
-      .map((branch) => analyzeExpression(branch, env, ctx));
-    return {
-      schema: createUnionSchema(
-        values.map((value) => value.schema),
-        values.map(schemaRootForValue)
-      ),
-    };
+  // The expressions are condition, then-branch, and else-branch; while editing,
+  // the unfinished expression may not contain the else-branch yet.
+  const expressions = node.getChildren(NODE.Expression);
+  if (expressions.length >= 2) {
+    const test = analyzeBooleanOperand(expressions[0], env, ctx);
+    const condition = conditionFromValue(test, env, ctx.runtime);
+    const values: Value[] = [];
+    if (condition.canBeTrue) {
+      values.push(
+        analyzeExpression(
+          expressions[1],
+          cloneEnvironment(env, condition.whenTrue),
+          ctx
+        )
+      );
+    }
+    if (expressions[2] && condition.canBeFalse) {
+      values.push(
+        analyzeExpression(
+          expressions[2],
+          cloneEnvironment(env, condition.whenFalse),
+          ctx
+        )
+      );
+    }
+    return values.length === 0
+      ? { schema: NO_VALUES_SCHEMA }
+      : {
+          schema: createUnionSchema(
+            values.map((value) => value.schema),
+            values.map(schemaRootForValue)
+          ),
+          mayReadNull: values.some((value) => value.mayReadNull),
+          error: test.error,
+        };
   }
   return analyzeOperators(node, env, ctx);
+}
+
+type Narrowing = NarrowedSchema & { possible: boolean };
+type NarrowingFilter = (value: Value) => Narrowing;
+
+function isSameSchema(left: NarrowedSchema, right: NarrowedSchema): boolean {
+  return left.schema === right.schema && left.root === right.root;
+}
+
+function isSameNarrowing(left: NarrowedSchema, right: NarrowedSchema): boolean {
+  return (
+    isSameSchema(left, right) && !!left.mayReadNull === !!right.mayReadNull
+  );
+}
+
+// Reproject a retained route only if the current parent has a subset of the
+// same resolved alternatives. Different identities may overlap.
+function isSchemaSubset(
+  value: Value,
+  original: NarrowedSchema,
+  runtime: OpelRuntime
+): boolean {
+  if (value.mayReadNull && !original.mayReadNull) {
+    return false;
+  }
+  const candidates = resolveSchemaVariants(
+    value.schema,
+    schemaRootForValue(value),
+    runtime
+  );
+  const alternatives = resolveSchemaVariants(
+    original.schema,
+    original.root,
+    runtime
+  );
+  return candidates.every((candidate) => {
+    const references = candidate.references ?? [];
+    return alternatives.some(
+      (alternative) =>
+        isSameSchema(candidate, alternative) &&
+        references.length === (alternative.references?.length ?? 0) &&
+        references.every(
+          (reference, index) => reference === alternative.references?.[index]
+        )
+    );
+  });
+}
+
+function unionOfNarrowings(values: NarrowedSchema[]): NarrowedSchema {
+  return {
+    schema: createUnionSchema(
+      values.map((value) => value.schema),
+      values.map((value) => value.root)
+    ),
+    root: values[0].root,
+    mayReadNull: values.some((value) => value.mayReadNull),
+  };
+}
+
+// Replaying guards through many joins can revisit the same paths.
+function replayNarrowing(
+  replay: NarrowingReplay,
+  value: Value,
+  budget: ReplayBudget,
+  useSnapshot = false
+): ReplayResult {
+  if (budget.remaining === 0) {
+    return undefined;
+  }
+  budget.remaining--;
+  return replay(value, budget, useSnapshot);
+}
+
+function replayAlternatives<T>(
+  alternatives: T[],
+  run: (alternative: T) => ReplayResult
+): ReplayResult {
+  const results: NarrowedSchema[] = [];
+  for (const alternative of alternatives) {
+    const result = run(alternative);
+    if (!result || result === UNREFINED_PROPERTY) {
+      return result;
+    }
+    results.push(result);
+  }
+  return unionOfNarrowings(results);
+}
+
+// Join facts from reachable routes, retaining conditional child facts only
+// when a later parent guard can rule out the unrefined routes.
+function joinNarrowings(
+  paths: PathNarrowings[],
+  ctx: SemanticContext
+): PathNarrowings {
+  if (paths.length === 0) {
+    return new Map();
+  }
+  if (paths.every((path) => path === paths[0])) {
+    return paths[0];
+  }
+  const joined = new Map<string, NarrowedValue>();
+  const keys = new Set(paths.flatMap((path) => [...path.keys()]));
+  for (const key of keys) {
+    const values = paths.map((narrowings) => narrowings.get(key));
+    const present = values.filter((value) => value !== undefined);
+    const first = present[0];
+    if (values.every((value) => value === first)) {
+      joined.set(key, first);
+      continue;
+    }
+    const conditional =
+      present.length !== paths.length ||
+      present.some((value) => value.conditional);
+    const merged: NarrowedValue = {
+      ...(conditional
+        ? { schema: ANY_VALUE_SCHEMA, root: first.root }
+        : unionOfNarrowings(present)),
+      path: first.path,
+      conditional,
+    };
+    const rechecks = present.map((value) => value.recheck);
+    if (!conditional && rechecks.every((recheck) => recheck !== undefined)) {
+      merged.recheck = (value, budget) =>
+        replayAlternatives(rechecks, (recheck) =>
+          replayNarrowing(recheck, value, budget)
+        );
+    }
+    if (first.path.segments.length > 0) {
+      merged.property = joinPropertyRoutes(first.path, paths, values, ctx);
+    }
+    if (!conditional || merged.property) {
+      joined.set(key, merged);
+    }
+  }
+  return joined;
+}
+
+function joinPropertyRoutes(
+  path: StablePath,
+  paths: PathNarrowings[],
+  values: (NarrowedValue | undefined)[],
+  ctx: SemanticContext
+): PropertyRefinement | undefined {
+  const routes = paths.map((narrowings, index) => ({
+    property: values[index]?.property,
+    guards: ancestorRechecks(path, narrowings),
+  }));
+  if (
+    routes.some(
+      ({ property, guards }, index) =>
+        !property &&
+        (values[index] || guards.every((guard) => guard === undefined))
+    )
+  ) {
+    return undefined;
+  }
+  const parent = routes[0].property?.parent;
+  const firstGuards = routes[0].guards;
+  const sameParent =
+    parent !== undefined &&
+    routes.every(
+      ({ property }) =>
+        property?.parent && isSameNarrowing(parent, property.parent)
+    );
+  // Keep child facts associated with their original parent. Replay uses a
+  // fresh projection only when it fits that route's original schema.
+  return {
+    parent: sameParent ? parent : undefined,
+    dependsOnHigherAncestors: routes.some(
+      ({ property, guards }) =>
+        property?.dependsOnHigherAncestors ||
+        // A higher guard shared by all routes cannot distinguish one route.
+        guards.some((guard, index) => index > 0 && guard !== firstGuards[index])
+    ),
+    replay: (value, budget, useSnapshot) =>
+      replayAlternatives(routes, ({ property, guards }) => {
+        const match = checkAncestors(value, guards, budget, ctx);
+        if (match === undefined) {
+          return undefined;
+        }
+        if (match === false) {
+          return { schema: NO_VALUES_SCHEMA, root: schemaRootForValue(value) };
+        }
+        const access = value.propertyPath;
+        const projected =
+          access && match.parent && match.parent !== access.parent
+            ? resolvePropertyAccess(
+                match.parent,
+                access.name,
+                undefined,
+                undefined,
+                ctx
+              )
+            : value;
+        const result = property
+          ? replayNarrowing(
+              property.replay,
+              projected,
+              budget,
+              useSnapshot || !sameParent
+            )
+          : UNREFINED_PROPERTY;
+        // "Unrefined" refers to this route's projection. Keep a narrower
+        // projection instead of returning the entire joined input.
+        if (
+          result === UNREFINED_PROPERTY &&
+          projected !== value &&
+          isSchemaSubset(projected, narrowingSchema(value), ctx.runtime)
+        ) {
+          return narrowingSchema(projected);
+        }
+        return result;
+      }),
+  };
+}
+
+function conditionFromValue(
+  value: Value,
+  env: Environment,
+  runtime: OpelRuntime
+): ConditionResult {
+  if (value.condition) {
+    const result = value.condition.evaluate(env);
+    return value.condition.negated ? invertCondition(result) : result;
+  }
+  const narrowings = environmentNarrowings(env);
+  // Logical operators and if treat null as false.
+  return {
+    canBeTrue:
+      value.literal !== false &&
+      value.literal !== null &&
+      !(
+        value.literal === undefined &&
+        valueHasOnlyTypes(value, runtime, ['null'])
+      ),
+    canBeFalse: value.literal !== true,
+    whenTrue: narrowings,
+    whenFalse: narrowings,
+  };
+}
+
+function analyzeBooleanOperand(
+  node: SyntaxNode,
+  env: Environment,
+  ctx: SemanticContext
+): Value {
+  const value = analyzeExpression(node, env, ctx);
+  if (!hasInvalidFunctionOperand([value], ctx.runtime)) {
+    return value;
+  }
+  addDiagnostic(
+    node,
+    'error',
+    'A function value cannot be used as a boolean condition.',
+    ctx.diagnostics
+  );
+  return { ...value, error: true };
+}
+
+function invertCondition(condition: ConditionResult): ConditionResult {
+  return {
+    canBeTrue: condition.canBeFalse,
+    canBeFalse: condition.canBeTrue,
+    whenTrue: condition.whenFalse,
+    whenFalse: condition.whenTrue,
+  };
+}
+
+function combineAnd(
+  left: ConditionResult,
+  right: ConditionResult,
+  ctx: SemanticContext
+): ConditionResult {
+  const falsePaths = [
+    { reachable: left.canBeFalse, narrowings: left.whenFalse },
+    {
+      reachable: left.canBeTrue && right.canBeFalse,
+      narrowings: right.whenFalse,
+    },
+  ].filter((path) => path.reachable);
+  return {
+    canBeTrue: left.canBeTrue && right.canBeTrue,
+    canBeFalse: falsePaths.length > 0,
+    whenTrue: right.whenTrue,
+    whenFalse: joinNarrowings(
+      falsePaths.map((path) => path.narrowings),
+      ctx
+    ),
+  };
+}
+
+function combineOr(
+  left: ConditionResult,
+  right: ConditionResult,
+  ctx: SemanticContext
+): ConditionResult {
+  const truePaths = [
+    { reachable: left.canBeTrue, narrowings: left.whenTrue },
+    {
+      reachable: left.canBeFalse && right.canBeTrue,
+      narrowings: right.whenTrue,
+    },
+  ].filter((path) => path.reachable);
+  return {
+    canBeTrue: truePaths.length > 0,
+    canBeFalse: left.canBeFalse && right.canBeFalse,
+    whenTrue: joinNarrowings(
+      truePaths.map((path) => path.narrowings),
+      ctx
+    ),
+    whenFalse: right.whenFalse,
+  };
+}
+
+// Shared skeleton: `decide` returns the variant to keep, a replacement, or undefined to drop it.
+function narrowVariants(
+  value: Value,
+  ctx: SemanticContext,
+  decide: (variant: SchemaResolution) => SchemaResolution | undefined
+): Narrowing {
+  const root = schemaRootForValue(value);
+  const variants = resolveSchemaVariants(value.schema, root, ctx.runtime);
+  const kept: SchemaResolution[] = [];
+  for (const variant of variants) {
+    if (variant.schema === true) {
+      kept.push(variant);
+      continue;
+    }
+    if (variant.schema === false) {
+      continue;
+    }
+    const decided = decide(variant);
+    if (decided) {
+      kept.push(decided);
+    }
+  }
+  if (
+    kept.length === variants.length &&
+    kept.every((variant, index) => variant === variants[index])
+  ) {
+    return { schema: value.schema, root, possible: true };
+  }
+  const schema =
+    kept.length === 0
+      ? false
+      : createUnionSchema(
+          kept.map((variant) => variant.schema),
+          kept.map((variant) => variant.root),
+          kept.map((variant) => variant.references)
+        );
+  return { schema, root: kept[0]?.root ?? root, possible: schema !== false };
+}
+
+function filterNull(
+  value: Value,
+  wantNull: boolean,
+  ctx: SemanticContext
+): Narrowing {
+  if (wantNull && value.mayReadNull) {
+    return {
+      schema: NULL_VALUE_SCHEMA,
+      root: NULL_VALUE_SCHEMA,
+      possible: true,
+    };
+  }
+  return narrowVariants(value, ctx, (variant) => {
+    const types = getSchemaTypes(variant.schema, variant.root, ctx.runtime);
+    if (types.length === 0) {
+      return variant;
+    }
+    if (wantNull) {
+      return types.includes('null')
+        ? { schema: NULL_VALUE_SCHEMA, root: NULL_VALUE_SCHEMA }
+        : undefined;
+    }
+    return withoutNull(variant, types);
+  });
+}
+
+function withoutNull(
+  variant: SchemaResolution,
+  types: string[]
+): SchemaResolution | undefined {
+  const object = schemaObject(variant.schema);
+  if (!object || !types.includes('null')) {
+    return variant;
+  }
+  const nonNullTypes = types.filter((type) => type !== 'null');
+  if (nonNullTypes.length === 0) {
+    return undefined;
+  }
+  const narrowed = { ...object };
+  delete narrowed.nullable;
+  if (object.type !== undefined) {
+    narrowed.type = nonNullTypes as OpelPrimitive[];
+  }
+  if (Array.isArray(object.enum)) {
+    narrowed.enum = object.enum.filter((item) => item !== null);
+  }
+  return { ...variant, schema: narrowed as OpelSchema };
+}
+
+// OPEL compares parsed BigDecimals with scale-sensitive equals.
+function decimalLiteralParts(source: string): {
+  scale: number;
+  unscaled: string;
+} {
+  const minusSigns = source.match(/^-+/)?.[0].length ?? 0;
+  const negative = minusSigns % 2 === 1;
+  const unsigned = source.slice(minusSigns);
+  const point = unsigned.indexOf('.');
+  const scale = point < 0 ? 0 : unsigned.length - point - 1;
+  const digits = unsigned.replace('.', '').replace(/^0+(?=\d)/, '');
+  const normalized = digits || '0';
+  return {
+    scale,
+    unscaled:
+      normalized === '0' ? normalized : `${negative ? '-' : ''}${normalized}`,
+  };
+}
+
+function numericLiteralKey(value: Value): string | undefined {
+  if (value.numericText === undefined) {
+    return undefined;
+  }
+  const { scale, unscaled } = decimalLiteralParts(value.numericText);
+  return `${scale}:${unscaled}`;
+}
+
+function scalarComparison(
+  candidate: unknown,
+  other: unknown,
+  candidateNumericText?: string,
+  otherNumericText?: string
+): boolean | undefined {
+  if (candidate === null || other === null) {
+    return candidate === other;
+  }
+  if (typeof candidate === 'number' || typeof other === 'number') {
+    if (
+      typeof candidate !== 'number' ||
+      typeof other !== 'number' ||
+      candidateNumericText === undefined ||
+      otherNumericText === undefined
+    ) {
+      return undefined;
+    }
+    const left = decimalLiteralParts(candidateNumericText);
+    const right = decimalLiteralParts(otherNumericText);
+    return left.scale === right.scale && left.unscaled === right.unscaled;
+  }
+  if (
+    (typeof candidate === 'string' && typeof other === 'string') ||
+    (typeof candidate === 'boolean' && typeof other === 'boolean')
+  ) {
+    return candidate === other;
+  }
+  // Leave collection equality unknown. OPEL distinguishes nested decimals
+  // by scale and compares maps by their entries regardless of key order.
+  return undefined;
+}
+
+function compareNumericDiscriminator(
+  literal: number,
+  source: string | undefined,
+  tag: number,
+  checkLiteralConversion: boolean
+): false | undefined {
+  if (
+    source === undefined ||
+    !Number.isFinite(literal) ||
+    !Number.isFinite(tag)
+  ) {
+    return undefined;
+  }
+  // Schema numbers lack scale. Allow for Float rounding on both operands.
+  // 2 ** -126 is the smallest normal Float, and 2 ** -22 is twice the
+  // spacing above 1. Together they give a floor of two subnormal steps.
+  const magnitude = Math.max(2 ** -126, Math.abs(literal), Math.abs(tag));
+  if (Math.abs(literal - tag) <= magnitude * 2 ** -22) {
+    return undefined;
+  }
+  if (checkLiteralConversion && Number.isInteger(tag)) {
+    // OPEL returns false for != too if converting the right operand fails.
+    // The schema does not identify which Java integral type holds the tag.
+    const mayOverflow = [2 ** 7, 2 ** 15, 2 ** 31].some(
+      (limit) =>
+        tag >= -limit && tag < limit && (literal < -limit || literal >= limit)
+    );
+    if (
+      !Number.isSafeInteger(literal) ||
+      /\.\d*[1-9]/.test(source) ||
+      mayOverflow
+    ) {
+      return undefined;
+    }
+  }
+  return false;
+}
+
+type DiscriminatorComparison = (tag: unknown) => boolean | undefined;
+
+function schemaScalarValues(object: Record<string, unknown>): unknown[] | null {
+  if (object.const !== undefined) {
+    return [object.const];
+  }
+  return Array.isArray(object.enum) ? object.enum : null;
+}
+
+function propertyComparisonPossibilities(
+  schema: OpelSchema,
+  root: OpelSchema,
+  compare: DiscriminatorComparison,
+  ctx: SemanticContext
+): { equal: boolean; unequal: boolean } {
+  let equal = false;
+  let unequal = false;
+  let unknown = false;
+  for (const variant of resolveSchemaVariants(schema, root, ctx.runtime)) {
+    if (variant.schema === false) {
+      continue;
+    }
+    const object = schemaObject(variant.schema);
+    if (variant.schema === true || !object) {
+      unknown = true;
+      continue;
+    }
+    const values = schemaScalarValues(object);
+    if (!values) {
+      unknown = true;
+      continue;
+    }
+    for (const value of values) {
+      const comparison = compare(value);
+      if (comparison === true) {
+        equal = true;
+      } else if (comparison === false) {
+        unequal = true;
+      } else {
+        unknown = true;
+      }
+    }
+    if (
+      getSchemaTypes(variant.schema, variant.root, ctx.runtime).includes('null')
+    ) {
+      unequal = true;
+    }
+  }
+  return { equal: equal || unknown, unequal: unequal || unknown };
+}
+
+function filterDiscriminator(
+  value: Value,
+  property: string,
+  compare: DiscriminatorComparison,
+  wantEqual: boolean,
+  ctx: SemanticContext
+): Narrowing {
+  const narrowed = narrowVariants(value, ctx, (variant) => {
+    const object = schemaObject(variant.schema);
+    if (!object) {
+      return variant;
+    }
+    const types = getSchemaTypes(variant.schema, variant.root, ctx.runtime);
+    const canBeNull = types.includes('null');
+    if (canBeNull && types.length === 1) {
+      return wantEqual ? undefined : variant;
+    }
+    const properties = isRecord(object.properties) ? object.properties : {};
+    const hasProperty = Object.prototype.hasOwnProperty.call(
+      properties,
+      property
+    );
+    const propertySchemas = [
+      ...(hasProperty ? [properties[property] as OpelSchema] : []),
+      ...matchingPatternProperties(object, property),
+    ];
+    if (propertySchemas.length === 0) {
+      const additionalSchema = schemaForAdditionalProperty(object, property);
+      if (additionalSchema === false) {
+        return wantEqual ? undefined : variant;
+      }
+      if (additionalSchema !== undefined) {
+        propertySchemas.push(additionalSchema);
+      }
+    }
+    const propertySchema =
+      propertySchemas.length === 1
+        ? propertySchemas[0]
+        : propertySchemas.length > 1
+          ? combineSchemaValues(propertySchemas, variant.root, ctx.runtime)
+          : undefined;
+    const required =
+      Array.isArray(object.required) && object.required.includes(property);
+    const possibilities =
+      propertySchema !== undefined
+        ? propertyComparisonPossibilities(
+            propertySchema,
+            schemaRootFor(propertySchema, variant.root),
+            compare,
+            ctx
+          )
+        : { equal: true, unequal: true };
+    if (wantEqual) {
+      return possibilities.equal ? withoutNull(variant, types) : undefined;
+    }
+    if (
+      !required ||
+      possibilities.unequal ||
+      mapPropertyMayReadNull(object, property)
+    ) {
+      return variant;
+    }
+    return canBeNull
+      ? { schema: NULL_VALUE_SCHEMA, root: NULL_VALUE_SCHEMA }
+      : undefined;
+  });
+  if (!wantEqual && value.mayReadNull) {
+    return narrowed.possible
+      ? { ...narrowed, mayReadNull: true }
+      : { schema: NULL_VALUE_SCHEMA, root: NULL_VALUE_SCHEMA, possible: true };
+  }
+  return narrowed;
+}
+
+function narrowingsForValue(
+  env: Environment,
+  value: Value,
+  narrowing: Narrowing,
+  filter: NarrowingFilter,
+  ctx: SemanticContext
+): PathNarrowings {
+  const current = environmentNarrowings(env);
+  if (
+    !value.path ||
+    !narrowing.possible ||
+    isSameNarrowing(narrowingSchema(value), narrowing)
+  ) {
+    return current;
+  }
+  const key = stablePathKey(value.path);
+  const parent = value.propertyPath?.parent;
+  const previous = current.get(key);
+  const priorRefinement = previous?.property;
+  const priorRecheck = previous?.recheck;
+  const snapshot = narrowingSchema(narrowing);
+  const entry: NarrowedValue = {
+    ...snapshot,
+    path: value.path,
+    recheck: (candidate, budget) => {
+      if (!priorRecheck) {
+        return filter(candidate);
+      }
+      const prior = replayNarrowing(priorRecheck, candidate, budget);
+      return applyFilterAfterReplay(filter, candidate, prior);
+    },
+  };
+  if (parent && (!previous || priorRefinement)) {
+    const parentSchema = narrowingSchema(parent);
+    entry.property = {
+      parent:
+        priorRefinement && !priorRefinement.parent ? undefined : parentSchema,
+      dependsOnHigherAncestors: priorRefinement?.dependsOnHigherAncestors,
+      replay: (projected, budget, useSnapshot) => {
+        if (!priorRefinement) {
+          const currentParent = projected.propertyPath?.parent;
+          if (
+            useSnapshot &&
+            (!currentParent ||
+              !isSchemaSubset(currentParent, parentSchema, ctx.runtime))
+          ) {
+            return snapshot;
+          }
+          return filter(projected);
+        }
+        const prior = replayNarrowing(
+          priorRefinement.replay,
+          projected,
+          budget,
+          useSnapshot
+        );
+        return applyFilterAfterReplay(filter, projected, prior);
+      },
+    };
+  }
+  const narrowings = new Map(current);
+  narrowings.set(key, entry);
+  return narrowings;
+}
+
+function applyFilterAfterReplay(
+  filter: NarrowingFilter,
+  value: Value,
+  prior: ReplayResult
+): ReplayResult {
+  if (prior === undefined) {
+    return undefined;
+  }
+  return filter(
+    prior === UNREFINED_PROPERTY ? value : withNarrowedSchema(value, prior)
+  );
+}
+
+// Keep the guards that proved this route's parent and ancestor schemas.
+function ancestorRechecks(
+  path: StablePath,
+  narrowings: PathNarrowings
+): (NarrowingReplay | undefined)[] {
+  const rechecks: (NarrowingReplay | undefined)[] = [];
+  for (let depth = path.segments.length - 1; depth >= 0; depth--) {
+    const ancestor = {
+      root: path.root,
+      segments: path.segments.slice(0, depth),
+    };
+    rechecks.push(narrowings.get(stablePathKey(ancestor))?.recheck);
+  }
+  return rechecks;
+}
+
+function checkAncestors(
+  value: Value,
+  rechecks: (NarrowingReplay | undefined)[],
+  budget: ReplayBudget,
+  ctx: SemanticContext
+): { parent?: Value } | false | undefined {
+  const ancestors: Value[] = [];
+  for (
+    let ancestor = value.propertyPath?.parent;
+    ancestor && ancestors.length < rechecks.length;
+    ancestor = ancestor.propertyPath?.parent
+  ) {
+    ancestors.push(ancestor);
+  }
+  let parent: Value | undefined;
+  for (let index = ancestors.length - 1; index >= 0; index--) {
+    let ancestor = ancestors[index];
+    const access = ancestor.propertyPath;
+    if (access && parent && parent !== access.parent) {
+      if (budget.remaining === 0) {
+        return undefined;
+      }
+      budget.remaining--;
+      const projected = resolvePropertyAccess(
+        parent,
+        access.name,
+        undefined,
+        undefined,
+        ctx
+      );
+      // Keep restrictions already present in the current scope. A raw read
+      // through the narrowed ancestor can lack those property restrictions.
+      if (isSchemaSubset(projected, narrowingSchema(ancestor), ctx.runtime)) {
+        ancestor = projected;
+      }
+    }
+    const recheck = rechecks[index];
+    if (recheck) {
+      const result = replayNarrowing(recheck, ancestor, budget);
+      if (!result) {
+        return undefined;
+      }
+      if (result !== UNREFINED_PROPERTY) {
+        if (result.schema === NO_VALUES_SCHEMA) {
+          return false;
+        }
+        if (!isSameNarrowing(result, narrowingSchema(ancestor))) {
+          ancestor = withNarrowedSchema(ancestor, result);
+        }
+      }
+    }
+    parent = ancestor;
+  }
+  return { parent };
+}
+
+// Pick the operand compared against null; with `null == null`, prefer the side with a path.
+function operandComparedWithNull(left: Value, right: Value): Value | null {
+  if (left.literal === null && right.literal === null) {
+    return left.path ? left : right;
+  }
+  if (left.literal === null) {
+    return right;
+  }
+  if (right.literal === null) {
+    return left;
+  }
+  return null;
+}
+
+// Pick the narrowing for each outcome by `equality` and build the condition.
+function narrowedCondition(
+  env: Environment,
+  value: Value,
+  equality: boolean,
+  equalFilter: NarrowingFilter,
+  unequalFilter: NarrowingFilter,
+  ctx: SemanticContext
+): ConditionResult {
+  const trueFilter = equality ? equalFilter : unequalFilter;
+  const falseFilter = equality ? unequalFilter : equalFilter;
+  const trueNarrowing = trueFilter(value);
+  const falseNarrowing = falseFilter(value);
+  return {
+    canBeTrue: trueNarrowing.possible,
+    canBeFalse: falseNarrowing.possible,
+    whenTrue: narrowingsForValue(env, value, trueNarrowing, trueFilter, ctx),
+    whenFalse: narrowingsForValue(env, value, falseNarrowing, falseFilter, ctx),
+  };
+}
+
+function comparisonCondition(
+  operator: string,
+  left: Value,
+  right: Value,
+  env: Environment,
+  ctx: SemanticContext
+): ConditionResult {
+  const base = environmentNarrowings(env);
+  const equality = operator === NODE.EqualityOp;
+  const checkedValue = operandComparedWithNull(left, right);
+  if (checkedValue) {
+    return narrowedCondition(
+      env,
+      checkedValue,
+      equality,
+      (value) => filterNull(value, true, ctx),
+      (value) => filterNull(value, false, ctx),
+      ctx
+    );
+  }
+
+  const pathValue = left.propertyPath ? left : right;
+  const property = pathValue.propertyPath;
+  const candidateValue = pathValue === left ? right : left;
+  const candidate = candidateValue.literal;
+  if (
+    property &&
+    (typeof candidate === 'string' ||
+      typeof candidate === 'boolean' ||
+      typeof candidate === 'number')
+  ) {
+    // A null guard can narrow the property without changing the parent schema.
+    if (valueHasOnlyTypes(pathValue, ctx.runtime, ['null'])) {
+      return {
+        canBeTrue: !equality,
+        canBeFalse: equality,
+        whenTrue: base,
+        whenFalse: base,
+      };
+    }
+    const compare: DiscriminatorComparison = (tag) =>
+      typeof candidate === 'number' && typeof tag === 'number'
+        ? compareNumericDiscriminator(
+            candidate,
+            candidateValue.numericText,
+            tag,
+            !equality && pathValue === left
+          )
+        : scalarComparison(candidate, tag);
+    const parent = valueInScope(env, property.parent, ctx);
+    return narrowedCondition(
+      env,
+      parent,
+      equality,
+      (value) => filterDiscriminator(value, property.name, compare, true, ctx),
+      (value) => filterDiscriminator(value, property.name, compare, false, ctx),
+      ctx
+    );
+  }
+
+  if (left.literal !== undefined && right.literal !== undefined) {
+    const comparison = scalarComparison(
+      left.literal,
+      right.literal,
+      left.numericText,
+      right.numericText
+    );
+    if (comparison !== undefined) {
+      const result = equality ? comparison : !comparison;
+      return {
+        canBeTrue: result,
+        canBeFalse: !result,
+        whenTrue: base,
+        whenFalse: base,
+      };
+    }
+  }
+  return {
+    canBeTrue: true,
+    canBeFalse: true,
+    whenTrue: base,
+    whenFalse: base,
+  };
 }
 
 function analyzeFunctionCall(
@@ -313,7 +1392,7 @@ function analyzeFunctionCall(
       `Unknown function "${name}".`,
       ctx.diagnostics
     );
-    return { schema: true, error: true };
+    return { schema: ANY_VALUE_SCHEMA, error: true };
   }
   const argNodes = node.getChild(NODE.Args)?.getChildren(NODE.Expression) ?? [];
   const args = argNodes.map((arg) => analyzeExpression(arg, env, ctx));
@@ -325,9 +1404,9 @@ function analyzeFunctionCall(
         `Symbol "${name}" is not callable.`,
         ctx.diagnostics
       );
-      return { schema: true, error: true };
+      return { schema: ANY_VALUE_SCHEMA, error: true };
     }
-    return { schema: true };
+    return { schema: ANY_VALUE_SCHEMA };
   }
 
   return analyzeCall(value.callable, args, node, ctx, argNodes);
@@ -352,14 +1431,17 @@ function analyzeLambda(
     ctx.source.slice(param.from, param.to)
   );
   const body = node.getChild(NODE.FunctionBody);
-  const localEnvironment = new Map(env);
+  const localEnvironment = cloneEnvironment(env);
   const bindings = paramNodes.map(
     (param, index): Binding => ({
       name: names[index],
       from: param.from,
       to: param.to,
       kind: 'lambda parameter',
-      value: { schema: true },
+      value: {
+        schema: ANY_VALUE_SCHEMA,
+        path: { root: `binding:${param.from}`, segments: [] },
+      },
       used: false,
     })
   );
@@ -368,18 +1450,18 @@ function analyzeLambda(
   }
   const returnValue = body?.firstChild
     ? analyzeExpression(body.firstChild, localEnvironment, ctx)
-    : { schema: true };
+    : { schema: ANY_VALUE_SCHEMA };
   addUnusedBindingDiagnostics(bindings, ctx);
-  return callableValue({
-    signatures: [
-      {
-        parameters: names.map(
-          (name): OpelParameter => ({ name, schema: true })
-        ),
-        returns: returnValue.schema,
-      },
-    ],
-  });
+  const signature: OpelSignature = {
+    parameters: names.map(
+      (name): OpelParameter => ({ name, schema: ANY_VALUE_SCHEMA })
+    ),
+    returns: returnValue.schema,
+  };
+  if (returnValue.mayReadNull) {
+    LAMBDA_RETURN_MAY_READ_NULL.add(signature);
+  }
+  return callableValue({ signatures: [signature] });
 }
 
 function analyzePostfixExpression(
@@ -390,7 +1472,7 @@ function analyzePostfixExpression(
   const primaries = node.getChildren(NODE.Primary);
   let value = primaries[0]
     ? analyzeExpression(primaries[0], env, ctx)
-    : { schema: true };
+    : { schema: ANY_VALUE_SCHEMA };
   for (const postfix of node.getChildren(NODE.Postfix)) {
     const method = postfix.getChild(NODE.MethodCall);
     const field = postfix.getChild(NODE.FieldAccess);
@@ -409,24 +1491,37 @@ function analyzePostfixExpression(
           value,
           ctx.source.slice(dot.from, dot.to),
           field,
+          env,
           ctx
         );
       } else {
         const expression = field.getChild(NODE.Expression);
         const key = expression
           ? analyzeExpression(expression, env, ctx)
-          : { schema: true };
+          : { schema: ANY_VALUE_SCHEMA };
         const receiverRoot = schemaRootForValue(value);
         const receiverTypes = getSchemaTypes(
           value.schema,
           receiverRoot,
           ctx.runtime
         );
-        if (receiverTypes.includes('array')) {
-          if (
-            key.literal !== undefined &&
-            (!Number.isInteger(key.literal) || (key.literal as number) < 0)
-          ) {
+        const hasArray = receiverTypes.includes('array');
+        const hasMap = receiverTypes.includes('object');
+        const listIndex =
+          typeof key.literal === 'number' &&
+          Number.isInteger(key.literal) &&
+          key.literal >= 0
+            ? key.literal
+            : undefined;
+        const keyIsNumeric =
+          listIndex !== undefined ||
+          (hasArray &&
+            hasMap &&
+            key.literal === undefined &&
+            valueHasOnlyTypes(key, ctx.runtime, ['integer', 'number']));
+        // A map alternative can accept keys that are invalid list indices.
+        if (hasArray && (!hasMap || keyIsNumeric)) {
+          if (key.literal !== undefined && listIndex === undefined) {
             addDiagnostic(
               field,
               'error',
@@ -434,6 +1529,9 @@ function analyzePostfixExpression(
               ctx.diagnostics
             );
           } else {
+            const numericKey = numericLiteralKey(key);
+            let mayReadNull =
+              !!value.mayReadNull || receiverTypes.includes('null') || hasMap;
             const itemValues = resolveSchemaVariants(
               value.schema,
               receiverRoot,
@@ -444,20 +1542,28 @@ function analyzePostfixExpression(
                 resolution.root,
                 ctx.runtime
               );
-              if (types.length > 0 && !types.includes('array')) {
-                return [];
+              const object = schemaObject(resolution.schema);
+              const schemas: OpelSchema[] = [];
+              if (types.includes('object') && object) {
+                const extra = schemaForNumericMapKey(object, numericKey);
+                if (extra !== false) {
+                  schemas.push(extra ?? ANY_VALUE_SCHEMA);
+                }
               }
-              const items = schemaObject(resolution.schema)?.items as
-                | OpelSchema
-                | undefined;
-              return items !== undefined
-                ? [
-                    {
-                      schema: items,
-                      root: schemaRootFor(items, resolution.root),
-                    },
-                  ]
-                : [{ schema: true as const, root: resolution.root }];
+              if (types.length === 0 || types.includes('array')) {
+                const nullableIndices = object
+                  ? NULLABLE_LIST_INDICES.get(object)
+                  : undefined;
+                mayReadNull ||=
+                  nullableIndices !== undefined &&
+                  (listIndex === undefined || nullableIndices.has(listIndex));
+                const items = object?.items as OpelSchema | undefined;
+                schemas.push(items ?? ANY_VALUE_SCHEMA);
+              }
+              return schemas.map((schema) => ({
+                schema,
+                root: schemaRootFor(schema, resolution.root),
+              }));
             });
             const itemSchema = createUnionSchema(
               itemValues.map((item) => item.schema),
@@ -466,15 +1572,25 @@ function analyzePostfixExpression(
             value = {
               schema: itemSchema,
               root: itemValues[0]?.root ?? receiverRoot,
+              mayReadNull,
             };
           }
         } else if (
           key.literal !== undefined &&
           typeof key.literal === 'string'
         ) {
-          value = resolvePropertyAccess(value, key.literal, field, ctx);
+          value = resolvePropertyAccess(
+            value,
+            key.literal,
+            field,
+            env,
+            ctx,
+            !!expression &&
+              staticStringKey(expression, ctx.source) !== undefined
+          );
         } else if (
-          receiverTypes.includes('object') &&
+          hasMap &&
+          !hasArray &&
           schemaObject(value.schema)?.additionalProperties === false
         ) {
           addDiagnostic(
@@ -483,10 +1599,11 @@ function analyzePostfixExpression(
             `Dynamic property access is discouraged on closed object type ${schemaDescription(value.schema, schemaRootForValue(value), ctx.runtime)}; use a known property name.`,
             ctx.diagnostics
           );
+          value = { schema: ANY_VALUE_SCHEMA };
         } else if (isImpossibleValue(value, ctx)) {
-          value = { schema: false, root: receiverRoot };
+          value = { schema: NO_VALUES_SCHEMA, root: receiverRoot };
         } else {
-          value = { schema: true };
+          value = { schema: ANY_VALUE_SCHEMA };
         }
       }
     } else if (group) {
@@ -501,9 +1618,9 @@ function analyzePostfixExpression(
             `This expression is not callable. Type '${valueDescription(value, ctx)}' has no call signatures.`,
             ctx.diagnostics
           );
-          value = { schema: true, error: true };
+          value = { schema: ANY_VALUE_SCHEMA, error: true };
         } else {
-          value = { schema: true };
+          value = { schema: ANY_VALUE_SCHEMA };
         }
       } else {
         value = analyzeCall(value.callable, args, group, ctx, argNodes);
@@ -563,6 +1680,7 @@ function analyzeAtom(
     return {
       schema: { type: valueType(value) as OpelPrimitive },
       literal: value,
+      numericText: ctx.source.slice(number.from, number.to),
     };
   }
   const string = node.getChild(NODE.StringLiteral);
@@ -583,7 +1701,7 @@ function analyzeAtom(
     const expression = parenthesized.getChild(NODE.Expression);
     return expression
       ? analyzeExpression(expression, env, ctx)
-      : { schema: true };
+      : { schema: ANY_VALUE_SCHEMA };
   }
   const functionCall = node.getChild(NODE.FunctionCall);
   if (functionCall) {
@@ -607,14 +1725,24 @@ function analyzeList(
         .getChildren(NODE.Expression)
         .map((arg) => analyzeExpression(arg, env, ctx))
     : [];
+  const schema = {
+    type: 'array' as const,
+    items: createUnionSchema(
+      values.map((value) => value.schema),
+      values.map(schemaRootForValue)
+    ),
+  };
+  const nullableIndices = new Set<number>();
+  for (const [index, value] of values.entries()) {
+    if (value.mayReadNull) {
+      nullableIndices.add(index);
+    }
+  }
+  if (nullableIndices.size > 0) {
+    NULLABLE_LIST_INDICES.set(schema, nullableIndices);
+  }
   return {
-    schema: {
-      type: 'array',
-      items: createUnionSchema(
-        values.map((value) => value.schema),
-        values.map(schemaRootForValue)
-      ),
-    },
+    schema,
     literal: values.every((value) => value.literal !== undefined)
       ? values.map((value) => value.literal)
       : undefined,
@@ -622,7 +1750,7 @@ function analyzeList(
 }
 
 type MapKeyNames = {
-  // Available only when the entire key domain is a finite set of strings.
+  // Finite string names tracked as named properties.
   names: Set<string> | undefined;
   // Undefined allows any string; a set may coexist with non-string keys.
   possibleNames: Set<string> | undefined;
@@ -689,6 +1817,23 @@ function mapKeyNames(key: Value, ctx: SemanticContext): MapKeyNames {
   };
 }
 
+function mapNumericKey(
+  key: Value,
+  ctx: SemanticContext
+): string | null | undefined {
+  if (key.literal !== undefined) {
+    return typeof key.literal === 'number' ? numericLiteralKey(key) : null;
+  }
+  return schemaAllowsType(
+    key.schema,
+    'integer',
+    schemaRootForValue(key),
+    ctx.runtime
+  )
+    ? undefined
+    : null;
+}
+
 function analyzeMap(
   map: SyntaxNode,
   env: Environment,
@@ -696,9 +1841,12 @@ function analyzeMap(
 ): Value {
   const entries: (MapKeyNames & {
     value: Value;
-    identity: Value | string | undefined;
+    identity: string | null | undefined;
+    numericKey: string | null | undefined;
+    mayUseNullKey: boolean;
+    guaranteedName: string | undefined;
   })[] = [];
-  const lastEntryByIdentity = new Map<Value | string, number>();
+  const lastEntryByIdentity = new Map<string | null, number>();
   const pairs = map.getChild(NODE.Pairs);
   for (const pair of pairs ? pairs.getChildren(NODE.Pair) : []) {
     const key = pair.firstChild;
@@ -720,15 +1868,38 @@ function analyzeMap(
     const name = identifier
       ? ctx.source.slice(identifier.from, identifier.to)
       : undefined;
-    const identity =
-      name === undefined ? undefined : (env.get(name)?.value ?? name);
+    const keyNames = mapKeyNames(keyValue, ctx);
+    const isNullKey =
+      keyValue.literal !== undefined
+        ? keyValue.literal === null
+        : keyNames.possibleNames?.size === 0 &&
+          valueHasOnlyTypes(keyValue, ctx.runtime, ['null']);
+    const path = keyValue.computedPropertyPath ?? keyValue.path;
+    const pathIdentity = path ? stablePathKey(path) : name;
+    const identity = isNullKey ? null : pathIdentity;
     if (identity !== undefined) {
       lastEntryByIdentity.set(identity, entries.length);
     }
+    const mayUseNullKey =
+      keyNames.names !== undefined &&
+      (!!keyValue.mayReadNull ||
+        (keyValue.literal === undefined &&
+          schemaAllowsType(
+            keyValue.schema,
+            'null',
+            schemaRootForValue(keyValue),
+            ctx.runtime
+          )));
     entries.push({
       value: { ...value, schema: propertySchema, root: propertyRoot },
-      ...mapKeyNames(keyValue, ctx),
+      ...keyNames,
       identity,
+      numericKey: mapNumericKey(keyValue, ctx),
+      mayUseNullKey,
+      guaranteedName:
+        !mayUseNullKey && keyNames.names?.size === 1
+          ? keyNames.names.values().next().value
+          : undefined,
     });
   }
   // Analyze overwritten entries too, then omit them from the resulting shape.
@@ -739,6 +1910,7 @@ function analyzeMap(
   );
   const properties: Record<string, OpelSchema> = Object.create(null);
   const required: string[] = [];
+  const nullableProperties = new Set<string>();
   const names = new Set(
     remaining.flatMap((entry) => (entry.names ? [...entry.names] : []))
   );
@@ -746,7 +1918,7 @@ function analyzeMap(
     const values: Value[] = [];
     let guaranteed = false;
     for (const entry of remaining) {
-      if (entry.names?.size === 1 && entry.names.has(name)) {
+      if (entry.guaranteedName === name) {
         values.length = 0;
         values.push(entry.value);
         guaranteed = true;
@@ -763,20 +1935,29 @@ function analyzeMap(
     );
     if (guaranteed) {
       required.push(name);
+      if (values.some((value) => value.mayReadNull)) {
+        nullableProperties.add(name);
+      }
     }
   }
+  const lastNullEntry = remaining.findIndex((entry) => entry.identity === null);
+  // Keep the null alternative of named keys until a definite null key overwrites it.
   const additionalEntries = remaining
-    .filter((entry) => entry.names === undefined)
-    .map(({ possibleNames, value }) => ({
-      possibleNames,
+    .filter(
+      (entry, index) =>
+        entry.names === undefined ||
+        (entry.mayUseNullKey && index > lastNullEntry)
+    )
+    .map(({ names, possibleNames, numericKey, value }) => ({
+      possibleNames: names === undefined ? possibleNames : new Set<string>(),
+      numericKey: names === undefined ? numericKey : null,
       schema: value.schema,
       root: schemaRootForValue(value),
     }));
   const literal: Record<string, unknown> = Object.create(null);
   let hasLiteral = true;
   for (const entry of remaining) {
-    const name =
-      entry.names?.size === 1 ? entry.names.values().next().value : undefined;
+    const name = entry.guaranteedName;
     if (name === undefined || entry.value.literal === undefined) {
       hasLiteral = false;
     } else {
@@ -784,7 +1965,12 @@ function analyzeMap(
     }
   }
   return {
-    schema: createMapLiteralSchema(properties, required, additionalEntries),
+    schema: createMapLiteralSchema(
+      properties,
+      required,
+      additionalEntries,
+      nullableProperties
+    ),
     literal: hasLiteral ? literal : undefined,
   };
 }
@@ -796,32 +1982,60 @@ function analyzeOperators(
   ctx: SemanticContext
 ): Value {
   const parts = expressionChildren(node);
+  if (
+    node.name === NODE.AndExpression &&
+    node.getChildren(NODE.LogicalAnd).length > 0
+  ) {
+    return analyzeLogicalOperator(parts, env, ctx, 'and');
+  }
+  if (
+    node.name === NODE.OrExpression &&
+    node.getChildren(NODE.LogicalOr).length > 0
+  ) {
+    return analyzeLogicalOperator(parts, env, ctx, 'or');
+  }
   if (parts.length > 0) {
     const values = parts.map((part) => analyzeExpression(part, env, ctx));
-    const isBooleanExpression =
-      (node.name === NODE.OrExpression &&
-        node.getChildren(NODE.LogicalOr).length > 0) ||
-      (node.name === NODE.AndExpression &&
-        node.getChildren(NODE.LogicalAnd).length > 0) ||
-      (node.name === NODE.EqualityExpression &&
-        (node.getChildren(NODE.EqualityOp).length > 0 ||
-          node.getChildren(NODE.InequalityOp).length > 0)) ||
-      (node.name === NODE.RelationalExpression &&
-        [
-          NODE.GreaterThan,
-          NODE.GreaterThanOrEqual,
-          NODE.LessThan,
-          NODE.LessThanOrEqual,
-        ].some((name) => node.getChildren(name).length > 0));
-    if (isBooleanExpression) {
-      return { schema: { type: 'boolean' } };
+    if (node.name === NODE.RelationalExpression) {
+      const operators = [
+        ...node.getChildren(NODE.GreaterThan),
+        ...node.getChildren(NODE.GreaterThanOrEqual),
+        ...node.getChildren(NODE.LessThan),
+        ...node.getChildren(NODE.LessThanOrEqual),
+      ].sort((left, right) => left.from - right.from);
+      if (operators.length > 0) {
+        return analyzeOrderingComparison(operators, values, ctx);
+      }
+    }
+    if (node.name === NODE.EqualityExpression) {
+      const equalityOperators = [
+        ...node.getChildren(NODE.EqualityOp),
+        ...node.getChildren(NODE.InequalityOp),
+      ].sort((left, right) => left.from - right.from);
+      const condition =
+        equalityOperators.length === 1 && values.length === 2
+          ? (scope: Environment) =>
+              comparisonCondition(
+                equalityOperators[0].name,
+                valueInScope(scope, values[0], ctx),
+                valueInScope(scope, values[1], ctx),
+                scope,
+                ctx
+              )
+          : undefined;
+      if (equalityOperators.length > 0) {
+        return {
+          schema: { type: 'boolean' },
+          ...(condition ? { condition: { evaluate: condition } } : {}),
+        };
+      }
     }
     if (
       node.name === NODE.AdditiveExpression ||
       node.name === NODE.MultiplyExpression
     ) {
       if (validateArithmeticOperands(node, values, ctx)) {
-        return { schema: true, error: true };
+        return { schema: ANY_VALUE_SCHEMA, error: true };
       }
     }
     if (
@@ -851,7 +2065,116 @@ function analyzeOperators(
     }
     return values[values.length - 1];
   }
-  return { schema: true };
+  return { schema: ANY_VALUE_SCHEMA };
+}
+
+function analyzeOrderingComparison(
+  operators: SyntaxNode[],
+  values: Value[],
+  ctx: SemanticContext
+): Value {
+  const result: Value = { schema: { type: 'boolean' } };
+  const invalidOperator = operators.find((_, index) => {
+    // Chained comparisons use the preceding comparison's boolean result.
+    const left = index === 0 ? values[0] : result;
+    const right = values[index + 1];
+    return (
+      right !== undefined &&
+      hasInvalidFunctionOperand([left, right], ctx.runtime)
+    );
+  });
+  if (invalidOperator) {
+    addInvalidFunctionOperandDiagnostic(invalidOperator, ctx);
+  }
+  return { ...result, error: invalidOperator !== undefined };
+}
+
+function analyzeLogicalOperator(
+  parts: SyntaxNode[],
+  env: Environment,
+  ctx: SemanticContext,
+  operator: 'and' | 'or'
+): Value {
+  const operands: Value[] = [];
+  const result = evaluateLogicalCondition(
+    parts.length,
+    env,
+    operator,
+    ctx,
+    (index, scope) => {
+      const operand = analyzeBooleanOperand(parts[index], scope, ctx);
+      operands.push(operand);
+      return operand;
+    }
+  );
+  const results = new WeakMap([[environmentNarrowings(env), result]]);
+  // A saved guard reuses resolved operands so it never relints its initializer.
+  function evaluate(scope: Environment): ConditionResult {
+    const narrowings = environmentNarrowings(scope);
+    const cached = results.get(narrowings);
+    if (cached) {
+      return cached;
+    }
+    // A shared guard can be reached under exponentially many distinct scopes.
+    // After the replay budget, keep the incoming refinements and both outcomes.
+    if (ctx.remainingGuardReplays === 0) {
+      return conditionFromValue(
+        { schema: ANY_VALUE_SCHEMA },
+        scope,
+        ctx.runtime
+      );
+    }
+    ctx.remainingGuardReplays--;
+    const condition = evaluateLogicalCondition(
+      parts.length,
+      scope,
+      operator,
+      ctx,
+      (index, operandScope) => {
+        const operand = operands[index];
+        return operand && valueInScope(operandScope, operand, ctx);
+      }
+    );
+    results.set(narrowings, condition);
+    return condition;
+  }
+  return {
+    schema: { type: 'boolean' },
+    condition: { evaluate },
+    error: operands.some((operand) => operand.error),
+  };
+}
+
+function evaluateLogicalCondition(
+  operandCount: number,
+  env: Environment,
+  operator: 'and' | 'or',
+  ctx: SemanticContext,
+  readOperand: (index: number, env: Environment) => Value | undefined
+): ConditionResult {
+  const unknown = { schema: ANY_VALUE_SCHEMA };
+  const first = operandCount > 0 ? readOperand(0, env) : undefined;
+  let condition = conditionFromValue(first ?? unknown, env, ctx.runtime);
+  for (let index = 1; index < operandCount; index++) {
+    const reachable =
+      operator === 'and' ? condition.canBeTrue : condition.canBeFalse;
+    if (!reachable) {
+      break;
+    }
+    const narrowings =
+      operator === 'and' ? condition.whenTrue : condition.whenFalse;
+    const childEnv = cloneEnvironment(env, narrowings);
+    const child = conditionFromValue(
+      readOperand(index, childEnv) ?? unknown,
+      childEnv,
+      ctx.runtime
+    );
+    condition =
+      operator === 'and'
+        ? combineAnd(condition, child, ctx)
+        : combineOr(condition, child, ctx);
+  }
+  return condition;
 }
 
 // Every pair of known union alternatives must accept the operator; unknown types stay permissive.
@@ -873,6 +2196,11 @@ function validateArithmeticOperands(
     const left = values[index];
     const right = values[index + 1];
     if (!left || !right) {
+      continue;
+    }
+    if (hasInvalidFunctionOperand([left, right], ctx.runtime)) {
+      addInvalidFunctionOperandDiagnostic(operator, ctx);
+      invalid = true;
       continue;
     }
 
@@ -915,6 +2243,42 @@ function validateArithmeticOperands(
   }
 
   return invalid;
+}
+
+function hasInvalidFunctionOperand(
+  operands: Value[],
+  runtime: OpelRuntime
+): boolean {
+  return (
+    operands.every(
+      (value) => !value.error && value.schema !== NO_VALUES_SCHEMA
+    ) && operands.some((value) => isKnownFunctionValue(value, runtime))
+  );
+}
+
+function addInvalidFunctionOperandDiagnostic(
+  operator: SyntaxNode,
+  ctx: SemanticContext
+): void {
+  const operatorText = ctx.source.slice(operator.from, operator.to);
+  addDiagnostic(
+    operator,
+    'error',
+    `Operator '${operatorText}' cannot be applied to a function value.`,
+    ctx.diagnostics
+  );
+}
+
+function isKnownFunctionValue(value: Value, runtime: OpelRuntime): boolean {
+  return (
+    value.callable !== undefined ||
+    (typeof value.schema !== 'boolean' &&
+      resolveSchemaVariants(
+        value.schema,
+        schemaRootForValue(value),
+        runtime
+      ).every((variant) => Boolean(schemaObject(variant.schema)?.callable)))
+  );
 }
 
 function isValidArithmeticPair(
@@ -1204,20 +2568,12 @@ function readLiteralValue(
   source: string
 ): { hasLiteralValue: boolean; value?: unknown } {
   if (node.name === NODE.StringLiteral) {
-    const text = source.slice(node.from, node.to);
-    const escapes: Record<string, string> = {
-      n: '\n',
-      r: '\r',
-      t: '\t',
-      '\\': '\\',
-      "'": "'",
-      '"': '"',
-    };
     return {
       hasLiteralValue: true,
-      value: text
-        .slice(1, -1)
-        .replace(/\\([\\'"nrt])/g, (_, char: string) => escapes[char] ?? char),
+      // OPEL's escape consumes the backslash and keeps the next character.
+      value: source
+        .slice(node.from + 1, node.to - 1)
+        .replace(/\\([\s\S])/g, '$1'),
     };
   }
   if (node.name === NODE.Number) {
@@ -1237,6 +2593,34 @@ function readLiteralValue(
     }
   }
   return { hasLiteralValue: false };
+}
+
+function staticStringKey(node: SyntaxNode, source: string): string | undefined {
+  let current = node;
+  while (true) {
+    if (current.name === NODE.StringLiteral) {
+      const literal = readLiteralValue(current, source);
+      return typeof literal.value === 'string' ? literal.value : undefined;
+    }
+    if (current.name === NODE.ParenthesizedExpression) {
+      const expression = current.getChild(NODE.Expression);
+      if (expression) {
+        current = expression;
+        continue;
+      }
+    }
+    if (
+      EXPRESSION_NODES.has(current.name) &&
+      current.firstChild &&
+      current.lastChild &&
+      current.firstChild.from === current.lastChild.from &&
+      current.firstChild.to === current.lastChild.to
+    ) {
+      current = current.firstChild;
+      continue;
+    }
+    return undefined;
+  }
 }
 
 function expressionChildren(node: SyntaxNode): SyntaxNode[] {
@@ -1266,7 +2650,7 @@ function addDeprecation(
 }
 
 function callableValue(callable: OpelCallable): Value {
-  return { schema: true, callable };
+  return { schema: ANY_VALUE_SCHEMA, callable };
 }
 
 function isKnownNonCallable(value: Value, ctx: SemanticContext): boolean {
@@ -1445,7 +2829,7 @@ function analyzeCall(
           ctx.diagnostics
         );
       }
-      return { schema: true, error: true };
+      return { schema: ANY_VALUE_SCHEMA, error: true };
     }
     if (signatures.length > 1) {
       addDiagnostic(
@@ -1458,7 +2842,7 @@ function analyzeCall(
   }
   const signature = signatures[0];
   if (!signature) {
-    return { schema: true };
+    return { schema: ANY_VALUE_SCHEMA };
   }
   addDeprecation(ctx, node, signature.deprecated ?? callable.deprecated);
   const resultSchema =
@@ -1471,6 +2855,9 @@ function analyzeCall(
   return {
     schema: resultSchema,
     root: schemaRootFor(resultSchema, resultSchema),
+    mayReadNull: signatures.some((item) =>
+      LAMBDA_RETURN_MAY_READ_NULL.has(item)
+    ),
   };
 }
 
@@ -1512,7 +2899,7 @@ function resolveIdentifier(
       ctx.diagnostics
     );
   }
-  return { schema: true, error: true };
+  return { schema: ANY_VALUE_SCHEMA, error: true };
 }
 
 function namedMethodReceivers(
@@ -1522,9 +2909,15 @@ function namedMethodReceivers(
 ): OpelMethodReceiver[] {
   return [
     ...new Set(
-      resolveSchemaVariants(schema, root, runtime).flatMap(
-        (variant) => variant.references ?? []
-      )
+      resolveSchemaVariants(schema, root, runtime).flatMap((variant) => {
+        if (!variant.references?.length) {
+          return [];
+        }
+        const types = getSchemaTypes(variant.schema, variant.root, runtime);
+        return types.length === 1 && types[0] === 'null'
+          ? []
+          : variant.references;
+      })
     ),
   ].filter(
     (reference) =>
@@ -1574,6 +2967,9 @@ function resolveMethods(
       return (types.length > 0 ? types : ['unknown'])
         .filter((type) => type !== 'never')
         .map((type) => {
+          if (type === 'null') {
+            return { key: type, callable: null };
+          }
           const receivers = [
             ...new Set([
               ...named,
@@ -1622,14 +3018,18 @@ function analyzeMethodCall(
   argNodes: SyntaxNode[]
 ): Value {
   if (receiver.error) {
-    return { schema: true };
+    return { schema: ANY_VALUE_SCHEMA };
   }
-  if (isImpossibleValue(receiver, ctx)) {
-    return { schema: false, root: schemaRootForValue(receiver) };
+  const impossible = isImpossibleValue(receiver, ctx);
+  if (impossible && !receiver.mayReadNull) {
+    return { schema: NO_VALUES_SCHEMA, root: schemaRootForValue(receiver) };
   }
-  const alternatives = resolveMethods(receiver, name, ctx);
+  const dispatchReceiver = impossible
+    ? { schema: NULL_VALUE_SCHEMA }
+    : receiver;
+  const alternatives = resolveMethods(dispatchReceiver, name, ctx);
   if (alternatives.length === 0) {
-    return { schema: true };
+    return { schema: ANY_VALUE_SCHEMA };
   }
   const complete = node.getChild(NODE.RParen) && !node.type.isError;
   // Receiver alternatives dispatch independently; they are not ordinary overloads.
@@ -1655,17 +3055,17 @@ function analyzeMethodCall(
     }
     const description =
       alternatives.length === 1
-        ? `type ${valueDescription(receiver, ctx)}`
+        ? `type ${valueDescription(dispatchReceiver, ctx)}`
         : 'every receiver variant';
     addDiagnostic(
       node,
       'error',
-      `Invalid method "${name}" on ${description}. Available methods: ${formatNames(availableMethods(receiver, ctx))}.`,
+      `Invalid method "${name}" on ${description}. Available methods: ${formatNames(availableMethods(dispatchReceiver, ctx))}.`,
       ctx.diagnostics
     );
-    return { schema: true, error: true };
+    return { schema: ANY_VALUE_SCHEMA, error: true };
   }
-  if (supported.length < alternatives.length) {
+  if (receiver.mayReadNull || supported.length < alternatives.length) {
     addDiagnostic(
       node,
       'warning',
@@ -1701,7 +3101,7 @@ function analyzeMethodCall(
   }));
   if (supported.includes(undefined)) {
     // An unknown receiver alternative may return any schema, so keep that result in the join.
-    resultValues.push({ schema: true, root: receiver.schema });
+    resultValues.push({ schema: ANY_VALUE_SCHEMA, root: receiver.schema });
   }
   return {
     schema: createUnionSchema(
@@ -1715,18 +3115,33 @@ function analyzeMethodCall(
 function resolvePropertyAccess(
   receiver: Value,
   name: string,
-  node: SyntaxNode,
-  ctx: SemanticContext
+  node: SyntaxNode | undefined,
+  env: Environment | undefined,
+  ctx: SemanticContext,
+  canNarrow = true
 ): Value {
-  if (receiver.error || receiver.schema === true) {
-    return { schema: true };
+  if (receiver.error || (receiver.schema === true && !receiver.mayReadNull)) {
+    return withPropertyPath(
+      receiver,
+      { schema: ANY_VALUE_SCHEMA },
+      name,
+      env,
+      canNarrow
+    );
   }
-  if (isImpossibleValue(receiver, ctx)) {
-    return { schema: false, root: schemaRootForValue(receiver) };
+  if (!receiver.mayReadNull && isImpossibleValue(receiver, ctx)) {
+    return withPropertyPath(
+      receiver,
+      { schema: NO_VALUES_SCHEMA, root: schemaRootForValue(receiver) },
+      name,
+      env,
+      canNarrow
+    );
   }
   const supports: Value[] = [];
   let hasExplicitSupport = false;
   let hasUnknownVariant = false;
+  let mayReadNull = !!receiver.mayReadNull;
   let unsupported = 0;
   const receiverRoot = schemaRootForValue(receiver);
   const variants = resolveSchemaVariants(
@@ -1744,6 +3159,9 @@ function resolvePropertyAccess(
       continue;
     }
     const types = getSchemaTypes(variant, resolution.root, ctx.runtime);
+    if (types.includes('null')) {
+      mayReadNull = true;
+    }
     if (types.some((type) => type !== 'object' && type !== 'never')) {
       unsupported++;
     }
@@ -1754,6 +3172,14 @@ function resolvePropertyAccess(
     if (!object) {
       unsupported++;
       continue;
+    }
+    // OPEL field access returns null when the key is absent.
+    if (
+      !Array.isArray(object.required) ||
+      !object.required.includes(name) ||
+      mapPropertyMayReadNull(object, name)
+    ) {
+      mayReadNull = true;
     }
     const properties = isRecord(object.properties) ? object.properties : {};
     const hasProperty = Object.prototype.hasOwnProperty.call(properties, name);
@@ -1776,16 +3202,16 @@ function resolvePropertyAccess(
         root: propertyRoot,
         ...(callable ? { callable } : {}),
       });
-      addDeprecation(
-        ctx,
-        node,
-        hasProperty
-          ? (schemaObject(properties[name] as OpelSchema)?.deprecated as
-              | boolean
-              | string
-              | undefined)
-          : undefined
-      );
+      if (node && hasProperty) {
+        addDeprecation(
+          ctx,
+          node,
+          schemaObject(properties[name] as OpelSchema)?.deprecated as
+            | boolean
+            | string
+            | undefined
+        );
+      }
       continue;
     }
     const additionalSchema = schemaForAdditionalProperty(object, name);
@@ -1801,13 +3227,14 @@ function resolvePropertyAccess(
     ) {
       unsupported++;
     }
-    const schema = additionalSchema ?? true;
+    const schema = additionalSchema ?? ANY_VALUE_SCHEMA;
     supports.push({ schema, root: schemaRootFor(schema, resolution.root) });
   }
-  if (hasUnknownVariant) {
-    return { schema: true };
-  }
-  if (unsupported > 0) {
+  let error = false;
+  if (
+    node &&
+    (receiver.mayReadNull || (!hasUnknownVariant && unsupported > 0))
+  ) {
     const schemaName = schemaDisplayName(receiver.schema, ctx.runtime);
     const properties = availableProperties(
       receiver.schema,
@@ -1815,25 +3242,131 @@ function resolvePropertyAccess(
       schemaRootForValue(receiver)
     );
     const propertyHint = formatPropertyHint(name, properties);
-    const message = hasExplicitSupport
-      ? `Property "${name}" is only defined for some variants${schemaName ? ` of schema "${schemaName}"` : ''}.`
-      : `Property "${name}" is not defined${schemaName ? ` in schema "${schemaName}"` : ''}.`;
+    const hasPossibleSupport = hasUnknownVariant || supports.length > 0;
+    error = !hasPossibleSupport;
+    const message =
+      hasExplicitSupport || (receiver.mayReadNull && hasPossibleSupport)
+        ? `Property "${name}" is only defined for some variants${schemaName ? ` of schema "${schemaName}"` : ''}.`
+        : `Property "${name}" is not defined${schemaName ? ` in schema "${schemaName}"` : ''}.`;
     addDiagnostic(
       node,
-      supports.length === 0 ? 'error' : 'warning',
+      error ? 'error' : 'warning',
       `${message} ${propertyHint}`,
       ctx.diagnostics
     );
   }
+  if (hasUnknownVariant) {
+    return withPropertyPath(
+      receiver,
+      { schema: ANY_VALUE_SCHEMA, mayReadNull: receiver.mayReadNull },
+      name,
+      env,
+      canNarrow
+    );
+  }
   const callable = supports.length === 1 ? supports[0].callable : undefined;
-  return {
-    schema: createUnionSchema(
-      supports.map((value) => value.schema),
-      supports.map((value) => schemaRootForValue(value))
-    ),
-    root: supports[0]?.root ?? receiverRoot,
-    ...(callable ? { callable } : {}),
+  return withPropertyPath(
+    receiver,
+    {
+      schema: createUnionSchema(
+        supports.map((value) => value.schema),
+        supports.map((value) => schemaRootForValue(value))
+      ),
+      root: supports[0]?.root ?? receiverRoot,
+      mayReadNull: !error && mayReadNull,
+      error,
+      ...(callable ? { callable } : {}),
+    },
+    name,
+    env,
+    canNarrow
+  );
+}
+
+function withPropertyPath(
+  receiver: Value,
+  property: Value,
+  name: string,
+  env: Environment | undefined,
+  canNarrow: boolean
+): Value {
+  const origin =
+    receiver.computedPropertyPath ?? (canNarrow ? undefined : receiver.path);
+  const computedPropertyPath = origin
+    ? { root: origin.root, segments: [...origin.segments, name] }
+    : undefined;
+  if (!canNarrow || !receiver.path) {
+    return computedPropertyPath
+      ? { ...property, computedPropertyPath }
+      : property;
+  }
+  const value: Value = {
+    ...property,
+    computedPropertyPath,
+    path: {
+      root: receiver.path.root,
+      segments: [...receiver.path.segments, name],
+    },
+    propertyPath: { parent: receiver, name },
   };
+  return env ? applyPathNarrowing(env, value) : value;
+}
+
+function applyPathNarrowing(env: Environment, value: Value): Value {
+  if (!value.path) {
+    return value;
+  }
+  const narrowing = environmentNarrowings(env).get(stablePathKey(value.path));
+  if (!narrowing) {
+    return value;
+  }
+  const parent = value.propertyPath?.parent;
+  const property = narrowing.property;
+  // Unrefined routes contribute the current projection when they may still run.
+  const projected = narrowingSchema(value);
+  const replayed =
+    parent &&
+    property &&
+    (property.dependsOnHigherAncestors ||
+      !property.parent ||
+      !isSameNarrowing(property.parent, narrowingSchema(parent)))
+      ? replayNarrowing(property.replay, value, {
+          remaining: MAX_PROPERTY_REFINEMENT_STEPS,
+        })
+      : undefined;
+  const result =
+    replayed === UNREFINED_PROPERTY
+      ? projected
+      : (replayed ?? (narrowing.conditional ? projected : narrowing));
+  return isSameNarrowing(projected, result)
+    ? value
+    : withNarrowedSchema(value, result);
+}
+
+// Aliases keep their original path. Recompute a property if an ancestor changed.
+function valueInScope(
+  env: Environment,
+  value: Value,
+  ctx: SemanticContext
+): Value {
+  const property = value.propertyPath;
+  if (!property) {
+    return applyPathNarrowing(env, value);
+  }
+  const parent = valueInScope(env, property.parent, ctx);
+  if (parent === property.parent) {
+    return applyPathNarrowing(env, value);
+  }
+  const projected = resolvePropertyAccess(
+    parent,
+    property.name,
+    undefined,
+    env,
+    ctx
+  );
+  return value.error
+    ? { ...projected, mayReadNull: false, error: true }
+    : projected;
 }
 
 // Local shadowing applies equally to bare calls and identifier expressions.
@@ -1845,12 +3378,16 @@ function lookupIdentifier(
   const localBinding = env.get(name);
   if (localBinding) {
     localBinding.used = true;
-    return localBinding.value;
+    return valueInScope(env, localBinding.value, ctx);
   }
   const globals = ctx.runtime.globals;
   if (globals && Object.prototype.hasOwnProperty.call(globals, name)) {
     const schema = globals[name];
-    return { schema, root: schema };
+    return applyPathNarrowing(env, {
+      schema,
+      root: schema,
+      path: { root: `global:${name}`, segments: [] },
+    });
   }
   const functions = ctx.runtime.functions;
   return functions && Object.prototype.hasOwnProperty.call(functions, name)

@@ -4,19 +4,26 @@ import type { OpelRuntime, OpelSchema } from '../types';
 // properties and union branches retain the roots needed by local references.
 const SCHEMA_ROOTS = new WeakMap<object, OpelSchema>();
 const SCHEMA_BRANCH_ROOTS = new WeakMap<object, OpelSchema[]>();
+const SCHEMA_BRANCH_REFERENCES = new WeakMap<
+  object,
+  (string[] | undefined)[]
+>();
 // allOf sibling constraints do not participate in branch-specific property checks.
 const OWN_SCHEMA_CONSTRAINTS = new WeakSet<object>();
 
 type AdditionalMapEntry = {
   possibleNames: ReadonlySet<string> | undefined;
+  // Undefined allows any numeric key. Null excludes numeric keys.
+  numericKey: string | null | undefined;
   schema: OpelSchema;
   root: OpelSchema;
 };
 
 // Map value checks include all keys, while property names can only match strings.
 const MAP_EXTRA_ENTRIES = new WeakMap<object, readonly AdditionalMapEntry[]>();
+const MAP_NULLABLE_PROPERTIES = new WeakMap<object, ReadonlySet<string>>();
 
-type SchemaResolution = {
+export type SchemaResolution = {
   schema: OpelSchema;
   root: OpelSchema;
   references?: string[];
@@ -45,42 +52,91 @@ export function schemaRootFor(
   return isRecord(schema) ? (SCHEMA_ROOTS.get(schema) ?? fallback) : fallback;
 }
 
-// Flatten oneOf branches while retaining unknown alternatives and branch roots.
+// Flatten oneOf branches, deduplicating only when shape and resolution context match.
 export function createUnionSchema(
   schemas: OpelSchema[],
-  roots: OpelSchema[] = []
+  roots: OpelSchema[] = [],
+  references: (string[] | undefined)[] = []
 ): OpelSchema {
   const flattened: OpelSchema[] = [];
   const flattenedRoots: OpelSchema[] = [];
+  const flattenedReferences: (string[] | undefined)[] = [];
+  const seen = new Map<OpelSchema, Map<OpelSchema, Set<string>>>();
+
+  function addBranch(
+    schema: OpelSchema,
+    root: OpelSchema,
+    references?: string[]
+  ) {
+    if (schema === false) {
+      return;
+    }
+    let rootsForSchema = seen.get(schema);
+    if (!rootsForSchema) {
+      rootsForSchema = new Map();
+      seen.set(schema, rootsForSchema);
+    }
+    let referencesForRoot = rootsForSchema.get(root);
+    if (!referencesForRoot) {
+      referencesForRoot = new Set();
+      rootsForSchema.set(root, referencesForRoot);
+    }
+    const referenceKey = JSON.stringify(references ?? []);
+    if (referencesForRoot.has(referenceKey)) {
+      return;
+    }
+    referencesForRoot.add(referenceKey);
+    flattened.push(schema);
+    flattenedRoots.push(root);
+    flattenedReferences.push(references);
+  }
+
   for (const [index, schema] of schemas.entries()) {
     const fallbackRoot = roots[index] ?? schema;
     const object = schemaObject(schema);
     const branchRoots = object ? SCHEMA_BRANCH_ROOTS.get(object) : undefined;
+    const inheritedReferences = references[index];
+    const branchReferences = object
+      ? SCHEMA_BRANCH_REFERENCES.get(object)
+      : undefined;
     if (object && Array.isArray(object.oneOf)) {
       for (const [branchIndex, branch] of object.oneOf.entries()) {
-        if (branch === false) {
-          continue;
-        }
-        flattened.push(branch as OpelSchema);
-        flattenedRoots.push(
+        const referencesForBranch = [
+          ...(inheritedReferences ?? []),
+          ...(branchReferences?.[branchIndex] ?? []),
+        ];
+        addBranch(
+          branch as OpelSchema,
           branchRoots?.[branchIndex] ??
-            schemaRootFor(branch as OpelSchema, fallbackRoot)
+            schemaRootFor(branch as OpelSchema, fallbackRoot),
+          referencesForBranch.length > 0 ? referencesForBranch : undefined
         );
       }
-    } else if (schema !== false) {
-      flattened.push(schema);
-      flattenedRoots.push(schemaRootFor(schema, fallbackRoot));
+    } else {
+      addBranch(
+        schema,
+        schemaRootFor(schema, fallbackRoot),
+        inheritedReferences
+      );
     }
   }
   if (flattened.length === 0) {
     return schemas.length === 0;
   }
   if (flattened.length === 1) {
+    if (flattenedReferences[0]?.length) {
+      const union = { oneOf: flattened };
+      SCHEMA_BRANCH_ROOTS.set(union, flattenedRoots);
+      SCHEMA_BRANCH_REFERENCES.set(union, flattenedReferences);
+      rememberSchemaRoot(union, flattenedRoots[0]);
+      return union;
+    }
     rememberSchemaRoot(flattened[0], flattenedRoots[0]);
     return flattened[0];
   }
   const union = { oneOf: flattened };
   SCHEMA_BRANCH_ROOTS.set(union, flattenedRoots);
+  SCHEMA_BRANCH_REFERENCES.set(union, flattenedReferences);
   rememberSchemaRoot(union, flattenedRoots[0]);
   return union;
 }
@@ -99,7 +155,8 @@ function mapEntryValueSchema(
 export function createMapLiteralSchema(
   properties: Record<string, OpelSchema>,
   required: string[],
-  additionalEntries: AdditionalMapEntry[]
+  additionalEntries: AdditionalMapEntry[],
+  nullableProperties: ReadonlySet<string>
 ): OpelSchema {
   const schema = {
     type: 'object' as const,
@@ -107,10 +164,25 @@ export function createMapLiteralSchema(
     required,
     additionalProperties: mapEntryValueSchema(additionalEntries),
   };
-  if (additionalEntries.some((entry) => entry.possibleNames !== undefined)) {
+  if (
+    additionalEntries.some(
+      (entry) =>
+        entry.possibleNames !== undefined || entry.numericKey !== undefined
+    )
+  ) {
     MAP_EXTRA_ENTRIES.set(schema, additionalEntries);
   }
+  if (nullableProperties.size > 0) {
+    MAP_NULLABLE_PROPERTIES.set(schema, nullableProperties);
+  }
   return schema;
+}
+
+export function mapPropertyMayReadNull(
+  object: Record<string, unknown>,
+  name: string
+): boolean {
+  return MAP_NULLABLE_PROPERTIES.get(object)?.has(name) ?? false;
 }
 
 export function schemaForAdditionalProperty(
@@ -118,7 +190,7 @@ export function schemaForAdditionalProperty(
   name: string
 ): OpelSchema | undefined {
   const entries = MAP_EXTRA_ENTRIES.get(object);
-  if (!entries) {
+  if (!entries || entries.every((entry) => entry.possibleNames === undefined)) {
     return object.additionalProperties as OpelSchema | undefined;
   }
   return mapEntryValueSchema(
@@ -127,6 +199,40 @@ export function schemaForAdditionalProperty(
         entry.possibleNames === undefined || entry.possibleNames.has(name)
     )
   );
+}
+
+export function schemaForNumericMapKey(
+  object: Record<string, unknown>,
+  key: string | undefined
+): OpelSchema | undefined {
+  const additional = object.additionalProperties as OpelSchema | undefined;
+  const entries = MAP_EXTRA_ENTRIES.get(object);
+  if (!entries) {
+    return additional;
+  }
+  const matching: AdditionalMapEntry[] = [];
+  const seen = new Set<string>();
+  // A later matching key overwrites an earlier entry.
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index];
+    const numericKey = entry.numericKey;
+    if (numericKey === null) {
+      continue;
+    }
+    if (numericKey !== undefined) {
+      if ((key !== undefined && key !== numericKey) || seen.has(numericKey)) {
+        continue;
+      }
+      seen.add(numericKey);
+    }
+    matching.push(entry);
+    if (key !== undefined && numericKey === key) {
+      break;
+    }
+  }
+  return matching.length === entries.length
+    ? additional
+    : mapEntryValueSchema(matching.reverse());
 }
 
 function decodePointerSegment(value: string): string {
@@ -530,12 +636,16 @@ export function resolveSchemaVariants(
   nextSeen.add(resolved.schema);
   if (Array.isArray(object.oneOf)) {
     const branchRoots = SCHEMA_BRANCH_ROOTS.get(object);
+    const branchReferences = SCHEMA_BRANCH_REFERENCES.get(object);
     const alternatives = object.oneOf.flatMap((child, index) =>
-      resolveSchemaVariants(
-        child as OpelSchema,
-        branchRoots?.[index] ?? resolved.root,
-        runtime,
-        nextSeen
+      withSchemaReferences(
+        resolveSchemaVariants(
+          child as OpelSchema,
+          branchRoots?.[index] ?? resolved.root,
+          runtime,
+          nextSeen
+        ),
+        branchReferences?.[index]
       )
     );
     const possible = alternatives.filter((variant) => variant.schema !== false);
@@ -546,12 +656,16 @@ export function resolveSchemaVariants(
   }
   if (Array.isArray(object.anyOf)) {
     const branchRoots = SCHEMA_BRANCH_ROOTS.get(object);
+    const branchReferences = SCHEMA_BRANCH_REFERENCES.get(object);
     const alternatives = object.anyOf.flatMap((child, index) =>
-      resolveSchemaVariants(
-        child as OpelSchema,
-        branchRoots?.[index] ?? resolved.root,
-        runtime,
-        nextSeen
+      withSchemaReferences(
+        resolveSchemaVariants(
+          child as OpelSchema,
+          branchRoots?.[index] ?? resolved.root,
+          runtime,
+          nextSeen
+        ),
+        branchReferences?.[index]
       )
     );
     const possible = alternatives.filter((variant) => variant.schema !== false);
@@ -622,15 +736,17 @@ export function getSchemaTypes(
     }
     if (variant === false) {
       types.add('never');
-    } else if (variant.type) {
-      for (const type of Array.isArray(variant.type)
+      continue;
+    }
+    let hasKnownNonNullType = false;
+    if (variant.type) {
+      const declaredTypes = Array.isArray(variant.type)
         ? variant.type
-        : [variant.type]) {
+        : [variant.type];
+      for (const type of declaredTypes) {
         types.add(type as string);
       }
-      if (variant.nullable) {
-        types.add('null');
-      }
+      hasKnownNonNullType = declaredTypes.some((type) => type !== 'null');
     } else if (
       variant.properties ||
       variant.required ||
@@ -638,14 +754,21 @@ export function getSchemaTypes(
       variant.patternProperties
     ) {
       types.add('object');
+      hasKnownNonNullType = true;
     } else if (variant.items !== undefined) {
       types.add('array');
+      hasKnownNonNullType = true;
     } else if (variant.const !== undefined) {
       types.add(valueType(variant.const));
+      hasKnownNonNullType = variant.const !== null;
     } else if (variant.enum?.length) {
       for (const value of variant.enum) {
         types.add(valueType(value));
       }
+      hasKnownNonNullType = variant.enum.some((value) => value !== null);
+    }
+    if (variant.nullable && hasKnownNonNullType) {
+      types.add('null');
     }
   }
   return [...types];

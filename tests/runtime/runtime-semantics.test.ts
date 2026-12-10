@@ -932,7 +932,7 @@ describe('runtime-aware semantics', () => {
     expect(diagnostics).toHaveLength(0);
   });
 
-  it('decodes escaped object literal keys before schema matching', () => {
+  it('keeps the character after a backslash in object literal keys', () => {
     const diagnostics = lint("accept({'a\\nb': 1})", {
       runtime: {
         functions: {
@@ -943,8 +943,8 @@ describe('runtime-aware semantics', () => {
                   {
                     schema: {
                       type: 'object',
-                      properties: { 'a\nb': { type: 'integer' } },
-                      required: ['a\nb'],
+                      properties: { anb: { type: 'integer' } },
+                      required: ['anb'],
                     },
                   },
                 ],
@@ -1192,6 +1192,175 @@ describe('runtime-aware semantics', () => {
       ).toBe(true);
     }
   });
+
+  describe('arithmetic with function values', () => {
+    const sketch = {
+      signatures: [{ parameters: [], returns: { type: 'integer' } }],
+    } as const;
+    const arithmeticRuntime = {
+      globals: { callback: { $ref: 'Callback' }, unknownValue: true },
+      schemas: { Callback: { callable: sketch } },
+      functions: { sketch },
+    } as const;
+    const options = { runtime: arithmeticRuntime };
+
+    it.each([
+      ['sketch - sketch', '-'],
+      ['sketch + sketch', '+'],
+      ['sketch * 2', '*'],
+      ['2 / sketch', '/'],
+      ['sketch - unknownValue', '-'],
+      ['val draw = sketch; draw - 2', '-'],
+      ['val identity = x -> x; identity + 2', '+'],
+      ['callback - 2', '-'],
+      ['-sketch', '-'],
+    ])('rejects %s', (source, operator) => {
+      const diagnostics = lint(source, options).filter(
+        (diagnostic) => diagnostic.severity === 'error'
+      );
+      const from = source.lastIndexOf(operator);
+      expect(diagnostics).toEqual([
+        {
+          from,
+          to: from + 1,
+          severity: 'error',
+          message: `Operator '${operator}' cannot be applied to a function value.`,
+        },
+      ]);
+    });
+
+    it.each(['-sketch() + sketch() * 2', 'unknownValue - 2'])(
+      'accepts %s',
+      (source) => {
+        expect(lint(source, options)).toEqual([]);
+      }
+    );
+  });
+
+  it.each([
+    ['lookup < lookup', '<'],
+    ['lookup <= 1', '<='],
+    ['1 > lookup', '>'],
+    ['val callback = lookup; callback >= 1', '>='],
+    ['1 < 2 < lookup', '<'],
+    ['lookup >= null', '>='],
+    ['val unset = null; unset < lookup', '<'],
+  ])('rejects ordering on a function value in %s', (source, operator) => {
+    const from = source.lastIndexOf(operator);
+    expect(lint(source, { runtime })).toEqual([
+      {
+        from,
+        to: from + operator.length,
+        severity: 'error',
+        message: `Operator '${operator}' cannot be applied to a function value.`,
+      },
+    ]);
+  });
+
+  it.each(['lookup(1) <= lookup(2)', 'lookup(1) >= null'])(
+    'accepts ordering in %s',
+    (source) => {
+      expect(lint(source, { runtime })).toEqual([]);
+    }
+  );
+
+  it('rejects logical negation of a function value', () => {
+    expect(lint('!lookup', { runtime })).toEqual([
+      {
+        from: 0,
+        to: 1,
+        severity: 'error',
+        message: "Operator '!' cannot be applied to a function value.",
+      },
+    ]);
+  });
+
+  it.each([
+    ['lookup && true', 'lookup'],
+    ['true && lookup', 'lookup'],
+    ['lookup || false', 'lookup'],
+    ['false || lookup', 'lookup'],
+    ['null || lookup', 'lookup'],
+    ['if (lookup) true else false', 'lookup'],
+    ['val callback = lookup; if (callback) true else false', 'callback'],
+    [
+      'val guard = user.id > 0 && lookup; if (user.id > 0 && guard) true else false',
+      'lookup',
+    ],
+  ])('rejects a function value in a boolean context in %s', (source, name) => {
+    const from = source.lastIndexOf(name);
+    expect(lint(source, { runtime })).toEqual([
+      {
+        from,
+        to: from + name.length,
+        severity: 'error',
+        message: 'A function value cannot be used as a boolean condition.',
+      },
+    ]);
+  });
+
+  it.each([
+    'lookup == lookup',
+    'lookup != lookup',
+    'if (lookup == lookup) true else false',
+  ])('accepts function equality in %s', (source) => {
+    expect(lint(source, { runtime })).toEqual([]);
+  });
+
+  it.each([
+    'false && lookup',
+    'true || lookup',
+    'null && lookup',
+    'val unset = null; unset && lookup',
+    'false && !lookup',
+    'true || (lookup < lookup)',
+    'if (false) lookup && true else true',
+    'if (null) lookup + 1 else true',
+    'if (true) true else !lookup',
+  ])('skips the unevaluated function operand in %s', (source) => {
+    expect(lint(source, { runtime })).toEqual([]);
+  });
+
+  it.each([
+    'if (flag == null) (if (flag) lookup + 1 else true) else true',
+    'val guard = flag && true; if (flag == null && guard) lookup + 1 else true',
+  ])('skips the true branch for a value narrowed to null in %s', (source) => {
+    const runtimeWithNullableFlag = {
+      ...runtime,
+      globals: { ...runtime.globals, flag: { type: ['boolean', 'null'] } },
+    } as const;
+    expect(lint(source, { runtime: runtimeWithNullableFlag })).toEqual([]);
+  });
+
+  it.each(['if (maybe) missing else true', 'maybe && missing'])(
+    'keeps untyped alternatives reachable in %s',
+    (source) => {
+      const options = {
+        runtime: { globals: { maybe: { oneOf: [{ type: 'null' }, {}] } } },
+      } as const;
+      expect(lint(source, options)).toEqual([
+        expect.objectContaining({ message: 'Unknown symbol "missing".' }),
+      ]);
+    }
+  );
+
+  it.each(['item.detail && lookup', 'if (item.detail) lookup + 1 else true'])(
+    'treats a property that must be absent as null in %s',
+    (source) => {
+      const runtimeWithAbsentDetail = {
+        ...runtime,
+        globals: {
+          ...runtime.globals,
+          item: {
+            type: 'object',
+            properties: { detail: false },
+            additionalProperties: false,
+          },
+        },
+      } as const;
+      expect(lint(source, { runtime: runtimeWithAbsentDetail })).toEqual([]);
+    }
+  );
 
   it('enforces required properties and strict local lambda arity', () => {
     const diagnostics = lint('val f = x -> x; f(1, 2)');

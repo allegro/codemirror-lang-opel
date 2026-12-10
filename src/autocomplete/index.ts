@@ -1,6 +1,7 @@
 import { syntaxTree } from '@codemirror/language';
 import { pickedCompletion } from '@codemirror/autocomplete';
-import { EditorSelection } from '@codemirror/state';
+import { EditorSelection, Text } from '@codemirror/state';
+import type { EditorState } from '@codemirror/state';
 import type { EditorView } from '@codemirror/view';
 import type { SyntaxNode, Tree } from '@lezer/common';
 import type {
@@ -11,16 +12,22 @@ import type {
 import {
   completionBaseType,
   completionSchemaDescription,
+  receiverMembersAt,
   visibleBindingsAt,
 } from '../linter/semantics';
 import {
   resolveSchemaReference,
   withIsolatedSchemaRoots,
 } from '../linter/schema';
+import type { SchemaResolution } from '../linter/schema';
 import type { RuntimeContext } from '../runtime';
 import { OPEL_KEYWORD_COMPLETIONS } from '../syntax/constants';
 import { OPEL_NODE_NAMES as NODE } from '../syntax/nodes';
 import type { OpelCallable, OpelRuntime, OpelSchema } from '../types';
+
+const KEYWORDS = new Set<string>(
+  OPEL_KEYWORD_COMPLETIONS.map(({ label }) => label)
+);
 
 /**
  * Creates an autocomplete extension for OPEL
@@ -32,48 +39,69 @@ export function opelCompletions(runtimeContext: RuntimeContext) {
       globalCompletion(name, schema, runtime)
     ),
     ...Object.entries(runtime.functions ?? {}).map(([name, callable]) =>
-      functionCompletion(name, callable, runtime)
+      callableCompletion(name, [callable], runtime)
     ),
   ];
   return (context: CompletionContext): CompletionResult | null => {
     const word = context.matchBefore(/[\w$]*/);
-    if (!word || (word.from === word.to && !context.explicit)) {
+    if (!word) {
       return null;
     }
 
-    const tree = syntaxTree(context.state);
-    const nodeBefore = tree.resolveInner(context.pos, -1);
-
-    let charBeforeWord: string | null = null;
-    for (let i = word.from - 1; i >= 0; i--) {
-      const char = context.state.sliceDoc(i, i + 1);
-      if (!/\s/.test(char)) {
-        charBeforeWord = char;
-        break;
+    const { state } = context;
+    const dotPosition = dotBefore(state, word.from);
+    if (dotPosition !== undefined) {
+      const dot = memberDot(syntaxTree(state), dotPosition);
+      const receiver = dot?.parent?.parent?.parent?.getChild(NODE.Primary);
+      const source = state.doc.toString();
+      if (!dot || !receiver || insideString(source, dotPosition)) {
+        return { from: word.from, options: [] };
       }
+      const suffix = memberSuffix(source, dot, word.to);
+      const existingName = suffix ? word.text + suffix : undefined;
+      return withIsolatedSchemaRoots(() => {
+        const { fields, methods } = receiverMembersAt(
+          receiver,
+          dotPosition,
+          source,
+          runtimeContext
+        );
+        return {
+          from: word.from,
+          options: [
+            ...fields
+              .filter(({ name }) => name !== existingName || !canUseDot(name))
+              .map(({ name, definitions }) =>
+                fieldCompletion(name, definitions, runtime)
+              ),
+            ...methods
+              .filter(({ name }) => name !== existingName && canUseDot(name))
+              .map(({ name, callables }) =>
+                callableCompletion(name, callables, runtime, 'method')
+              ),
+          ],
+        };
+      });
     }
-    if (charBeforeWord === '.' || nodeBefore.name === NODE.Dot) {
-      return {
-        from: word.from,
-        options: [],
-      };
+    if (word.from === word.to && !context.explicit) {
+      return null;
     }
 
-    const source = context.state.doc.toString();
+    const source = state.doc.toString();
     const suffix = /^[\w$]+/.exec(source.slice(word.to))?.[0];
     const existingName = suffix ? word.text + suffix : undefined;
     return withIsolatedSchemaRoots(() => {
       const bindings = visibleBindingsAt(
-        tree,
+        syntaxTree(state),
         source,
         context.pos,
         runtimeContext
       );
       const localCompletions = Array.from(bindings.values(), (binding) => {
         if (binding.value.callable) {
-          return functionCompletion(
+          return callableCompletion(
             binding.name,
-            binding.value.callable,
+            [binding.value.callable],
             runtime
           );
         }
@@ -93,6 +121,38 @@ export function opelCompletions(runtimeContext: RuntimeContext) {
   };
 }
 
+function dotBefore(state: EditorState, from: number): number | undefined {
+  for (let position = from - 1; position >= 0; position--) {
+    const character = state.sliceDoc(position, position + 1);
+    if (!/\s/.test(character)) {
+      return character === '.' ? position : undefined;
+    }
+  }
+  return undefined;
+}
+
+function memberDot(
+  tree: Tree,
+  position: number | undefined
+): SyntaxNode | undefined {
+  if (position === undefined) {
+    return undefined;
+  }
+  const node = tree.resolveInner(position + 1, -1);
+  if (
+    node.name === NODE.Dot &&
+    node.from === position &&
+    node.parent?.parent?.name === NODE.Postfix
+  ) {
+    return node;
+  }
+  return undefined;
+}
+
+function canUseDot(name: string) {
+  return /^[A-Za-z_$][\w$]*$/.test(name) && !KEYWORDS.has(name);
+}
+
 function variableCompletion(
   label: string,
   options: Pick<Completion, 'detail' | 'info'>
@@ -109,16 +169,16 @@ function deprecationNotice(deprecated: OpelCallable['deprecated']) {
     : 'Deprecated';
 }
 
-function globalCompletion(
-  name: string,
+function schemaDetails(
   schema: OpelSchema,
+  root: OpelSchema,
   runtime: OpelRuntime
-): Completion {
+) {
   let description: string | undefined;
   let deprecated: OpelCallable['deprecated'];
   // Use this schema's description and deprecation first.
   // Follow references to fill in either value if it is missing.
-  resolveSchemaReference(schema, schema, runtime, {
+  resolveSchemaReference(schema, root, runtime, {
     readOnly: true,
     visit(current) {
       if (typeof current !== 'boolean') {
@@ -127,7 +187,15 @@ function globalCompletion(
       }
     },
   });
+  return { description, deprecated };
+}
 
+function globalCompletion(
+  name: string,
+  schema: OpelSchema,
+  runtime: OpelRuntime
+): Completion {
+  const { description, deprecated } = schemaDetails(schema, schema, runtime);
   const baseType = withIsolatedSchemaRoots(() =>
     completionBaseType({ schema }, runtime)
   );
@@ -139,46 +207,94 @@ function globalCompletion(
   });
 }
 
-function functionCompletion(
+function fieldCompletion(
   name: string,
-  callable: OpelCallable,
+  definitions: SchemaResolution[],
   runtime: OpelRuntime
 ): Completion {
-  const deprecated =
-    callable.deprecated ||
-    (callable.signatures.length > 0 &&
-      callable.signatures.every((signature) => signature.deprecated));
+  const details = definitions.map(({ schema, root }) =>
+    schemaDetails(schema, root, runtime)
+  );
+  const descriptions = new Set(
+    details.map(({ description }) => description).filter(Boolean)
+  );
+  const notices = new Set(
+    details
+      .map(({ deprecated }) => deprecationNotice(deprecated))
+      .filter(Boolean)
+  );
+  return {
+    label: name,
+    type: 'property',
+    detail: notices.size ? 'Deprecated field' : 'field',
+    info:
+      [...[...descriptions].sort(), ...[...notices].sort()].join('\n') ||
+      undefined,
+    apply: insertCompletion,
+  };
+}
+
+function callableCompletion(
+  name: string,
+  callables: readonly OpelCallable[],
+  runtime: OpelRuntime,
+  type: 'function' | 'method' = 'function'
+): Completion {
+  const deprecated = callables.every(
+    (callable) =>
+      callable.deprecated ||
+      (callable.signatures.length > 0 &&
+        callable.signatures.every((signature) => signature.deprecated))
+  );
 
   let info: string | undefined;
   return {
     label: name,
-    type: 'function',
-    detail: deprecated ? 'Deprecated' : undefined,
+    type,
+    detail: deprecated
+      ? 'Deprecated'
+      : type === 'method'
+        ? 'method'
+        : undefined,
     get info() {
       info ??= [
-        ...callable.signatures.map((signature) => {
-          const parameters = signature.parameters.map(
-            ({ name, schema, optional }) => {
-              const type = completionSchemaDescription(schema, runtime);
-              if (typeof name === 'string' && name) {
-                return `${name}${optional ? '?' : ''}: ${type}`;
+        callables
+          .flatMap(({ signatures }) => signatures)
+          .map((signature) => {
+            const parameters = signature.parameters.map(
+              ({ name, schema, optional }) => {
+                const type = completionSchemaDescription(schema, runtime);
+                if (typeof name === 'string' && name) {
+                  return `${name}${optional ? '?' : ''}: ${type}`;
+                }
+                return optional ? `[${type}]` : type;
               }
-              return optional ? `[${type}]` : type;
-            }
-          );
-          const text = `${name}(${parameters.join(', ')}): ${completionSchemaDescription(signature.returns, runtime, signature)}`;
-          const notice = deprecationNotice(signature.deprecated);
-          return notice ? `${text} (${notice})` : text;
-        }),
-        callable.description,
-        deprecationNotice(callable.deprecated),
+            );
+            const text = `${name}(${parameters.join(', ')}): ${completionSchemaDescription(signature.returns, runtime, signature)}`;
+            const notice = deprecationNotice(signature.deprecated);
+            return notice ? `${text} (${notice})` : text;
+          }),
+        callables.map(({ description }) => description),
+        callables.map(({ deprecated }) => deprecationNotice(deprecated)),
       ]
+        .flatMap((lines) =>
+          type === 'method' ? [...new Set(lines)].sort() : lines
+        )
         .filter(Boolean)
         .join('\n');
       return info || undefined;
     },
-    apply: insertFunctionCall,
+    apply: insertCompletion,
   };
+}
+
+function memberSuffix(source: string, dot: SyntaxNode, end: number) {
+  const name = dot.nextSibling;
+  if (!name || name.from > end) {
+    return '';
+  }
+  const suffix = source.slice(end, name.to);
+  return /^[\w$]+$/.test(suffix) ? suffix : '';
 }
 
 function canInsertCall(source: string, tree: Tree, position: number) {
@@ -195,7 +311,11 @@ function canInsertCall(source: string, tree: Tree, position: number) {
     }
   }
 
-  // The parser recovers an unfinished string as an expression after the quote.
+  return !insideString(source, position);
+}
+
+// The parser recovers an unfinished string as an expression after the quote.
+function insideString(source: string, position: number) {
   let quote: string | undefined;
   for (let i = 0; i < position; i++) {
     const character = source[i];
@@ -213,10 +333,10 @@ function canInsertCall(source: string, tree: Tree, position: number) {
       quote = character;
     }
   }
-  return quote === undefined;
+  return quote !== undefined;
 }
 
-function insertFunctionCall(
+function insertCompletion(
   view: EditorView,
   completion: Completion,
   from: number,
@@ -227,6 +347,12 @@ function insertFunctionCall(
   const source = state.doc.toString();
   const { main } = state.selection;
   const prefix = state.sliceDoc(from, to);
+  const { label, type } = completion;
+  const field = type === 'property';
+  const bracket = field && !canUseDot(label);
+  const fieldText = bracket
+    ? `['${label.replace(/[\\'\r\n]/g, '\\$&')}']`
+    : label;
   const changes = state.changeByRange((range) => {
     const start = range.from + from - main.from;
     const end = to === main.from ? range.to : range.from + to - main.from;
@@ -239,20 +365,44 @@ function insertFunctionCall(
       return { range };
     }
 
-    const tail = /^([\w$]*)(\s*\()?/.exec(source.slice(end));
-    const suffixLength = tail?.[1].length ?? 0;
-    const opening = tail?.[2];
+    let suffixLength: number;
+    if (field || type === 'method') {
+      const dot = memberDot(tree, dotBefore(state, start));
+      if (!dot || insideString(source, dot.from)) {
+        return { range };
+      }
+      suffixLength = memberSuffix(source, dot, end).length;
+      if (field) {
+        const insertFrom = bracket ? dot.from : start;
+        const replaceEnd = bracket ? end + suffixLength : end;
+        const separator =
+          !bracket && suffixLength === 0 && /[\w$]/.test(source.charAt(end))
+            ? ' '
+            : '';
+        // Keep escaped carriage returns in quoted keys as literal characters.
+        const insert = Text.of((fieldText + separator).split('\n'));
+        return {
+          changes: { from: insertFrom, to: replaceEnd, insert },
+          range: EditorSelection.cursor(
+            insertFrom + insert.length - separator.length
+          ),
+        };
+      }
+    } else {
+      suffixLength = /^[\w$]+/.exec(source.slice(end))?.[0].length ?? 0;
+    }
+    const nameEnd = end + suffixLength;
+    const opening = /^\s*\(/.exec(source.slice(nameEnd))?.[0];
     const call = canInsertCall(source, tree, end);
-    const changes = [{ from: start, to: end, insert: completion.label }];
+    const changes = [{ from: start, to: end, insert: label }];
     if (call && !opening) {
-      const nameEnd = end + suffixLength;
       changes.push({ from: nameEnd, to: nameEnd, insert: '()' });
     }
     return {
       changes,
       range: EditorSelection.cursor(
         start +
-          completion.label.length +
+          label.length +
           (call ? suffixLength + (opening?.length ?? 1) : 0)
       ),
     };

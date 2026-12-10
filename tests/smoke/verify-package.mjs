@@ -23,13 +23,15 @@ if (typeof opelLinter !== 'function') {
   throw new Error('opelLinter export is not callable');
 }
 
-for (const [support, name] of [
-  [opel(), 'if'],
-  [opel({ runtime: { globals: { axisScale: true } } }), 'axisScale'],
+for (const [support, name, doc, explicit] of [
+  [opel(), 'if', '', true],
+  [opel({ runtime: { globals: { axisScale: true } } }), 'axisScale', '', true],
+  [opel(), 'key', "{'key': 1}.", false],
 ]) {
-  const state = EditorState.create({ extensions: support });
-  const [source] = state.languageDataAt('autocomplete', 0);
-  const result = source(new CompletionContext(state, 0, true));
+  const state = EditorState.create({ doc, extensions: support });
+  const pos = state.doc.length;
+  const [source] = state.languageDataAt('autocomplete', pos);
+  const result = source(new CompletionContext(state, pos, explicit));
   if (!result?.options.some((option) => option.label === name)) {
     throw new Error(`expected opel() to suggest ${name}`);
   }

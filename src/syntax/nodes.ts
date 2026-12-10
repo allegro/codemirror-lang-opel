@@ -14,8 +14,8 @@ export const OPEL_NODE_NAMES = {
   AndExpression: 'AndExpression', // A chain of logical-and expressions.
   EqualityExpression: 'EqualityExpression', // An equality or inequality expression.
   RelationalExpression: 'RelationalExpression', // A comparison expression.
-  AdditiveExpression: 'AdditiveExpression', // An addition or subtraction expression.
-  MultiplyExpression: 'MultiplyExpression', // A multiplication or division expression.
+  AdditionSubtractionExpression: 'AdditionSubtractionExpression', // An addition or subtraction expression.
+  MultiplicationDivisionExpression: 'MultiplicationDivisionExpression', // A multiplication or division expression.
   UnaryExpression: 'UnaryExpression', // A negated or signed expression.
   FunctionInstantiation: 'FunctionInstantiation', // A lambda/function definition.
   FunctionBody: 'FunctionBody', // The expression or block inside a lambda.

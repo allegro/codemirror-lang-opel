@@ -54,14 +54,14 @@ EqualityExpression {
 }
 
 RelationalExpression {
-  AdditiveExpression (!relational (GreaterThan | GreaterThanOrEqual | LessThan | LessThanOrEqual) AdditiveExpression)*
+  AdditionSubtractionExpression (!relational (GreaterThan | GreaterThanOrEqual | LessThan | LessThanOrEqual) AdditionSubtractionExpression)*
 }
 
-AdditiveExpression {
-  MultiplyExpression (!plus (Plus | Minus) MultiplyExpression)*
+AdditionSubtractionExpression {
+  MultiplicationDivisionExpression (!plus (Plus | Minus) MultiplicationDivisionExpression)*
 }
 
-MultiplyExpression {
+MultiplicationDivisionExpression {
   UnaryExpression (!multiply (Multiply | Divide) UnaryExpression)*
 }
 

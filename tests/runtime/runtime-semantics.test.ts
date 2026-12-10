@@ -38,6 +38,31 @@ const runtime = {
   },
 } as const;
 
+const integerSubstrOptions = {
+  runtime: {
+    functions: {
+      substr: {
+        signatures: [
+          {
+            parameters: [
+              { name: 'text', schema: { type: 'string' } },
+              { name: 'start', schema: { type: 'integer' } },
+            ],
+            returns: { type: 'string' },
+          },
+        ],
+      },
+    },
+    methods: {
+      string: {
+        length: {
+          signatures: [{ parameters: [], returns: { type: 'integer' } }],
+        },
+      },
+    },
+  },
+} as const;
+
 describe('runtime-aware semantics', () => {
   it('reports unknown symbols and functions with or without runtime metadata', () => {
     expect(
@@ -1162,6 +1187,49 @@ describe('runtime-aware semantics', () => {
         diagnostic.message.includes("Operator '+' cannot be applied")
       )
     ).toBe(true);
+  });
+
+  it('preserves integer addition, subtraction, and multiplication for integer parameters', () => {
+    expect(
+      lint(
+        "val text = 'sample'; substr(text, text.length() - 3)",
+        integerSubstrOptions
+      )
+    ).toEqual([]);
+    expect(
+      lint(
+        "val text = 'sample'; substr(text, text.length() + 3)",
+        integerSubstrOptions
+      )
+    ).toEqual([]);
+    expect(
+      lint(
+        "val text = 'sample'; substr(text, text.length() * 3)",
+        integerSubstrOptions
+      )
+    ).toEqual([]);
+  });
+
+  it('rejects fractional results and division for integer parameters', () => {
+    for (const operator of ['-', '+', '*', '/']) {
+      const fractionalStart = lint(
+        `val text = 'sample'; substr(text, text.length() ${operator} 3.5)`,
+        integerSubstrOptions
+      );
+      expect(fractionalStart).toHaveLength(1);
+      expect(fractionalStart[0].message).toContain(
+        'not assignable to parameter of type \'integer\''
+      );
+    }
+
+    const dividedStart = lint(
+      "val text = 'sample'; substr(text, text.length() / 3)",
+      integerSubstrOptions
+    );
+    expect(dividedStart).toHaveLength(1);
+    expect(dividedStart[0].message).toContain(
+      'not assignable to parameter of type \'integer\''
+    );
   });
 
   it('reports arithmetic applied to booleans on either side', () => {

@@ -101,9 +101,19 @@ user.na`);
   );
 
   it('suggests parameters and local declarations inside a lambda body', async () => {
-    expect(await labels('item -> it│')).toContain('item');
-    expect(await labels('(item, index) -> { val local = 1; │ }')).toEqual(
-      expect.arrayContaining(['item', 'index', 'local'])
+    const single = await complete('item -> it│');
+    expect(single?.options.find(({ label }) => label === 'item')).toEqual({
+      label: 'item',
+      type: 'variable',
+      detail: 'unknown',
+    });
+    const multiple = await complete('(item, index) -> { val local = 1; │ }');
+    expect(multiple?.options).toEqual(
+      expect.arrayContaining([
+        { label: 'item', type: 'variable', detail: 'unknown' },
+        { label: 'index', type: 'variable', detail: 'unknown' },
+        { label: 'local', type: 'variable', detail: 'integer' },
+      ])
     );
   });
 
@@ -163,9 +173,33 @@ describe('runtime name completions', () => {
     const result = await complete('val axisScale = 1; axi│', support);
     expect(
       result?.options.filter(({ label }) => label === 'axisScale')
-    ).toEqual([
-      { label: 'axisScale', type: 'variable', detail: 'declared variable' },
-    ]);
+    ).toEqual([{ label: 'axisScale', type: 'variable', detail: 'integer' }]);
+  });
+
+  it.each([
+    ['val item = selector; it│', 'unknown'],
+    ['val item = sketch(1); it│', 'null | object'],
+    ['val item = sketch(1); if (item != null) it│ else null', 'object'],
+    ['val item = record.note; it│', 'null | string'],
+  ])('shows the inferred local type at %s', async (input, detail) => {
+    const extensions = opel({
+      runtime: {
+        ...geometryRuntime,
+        globals: {
+          ...geometryRuntime.globals,
+          record: {
+            properties: { note: { $ref: '#/$defs/Note' } },
+            $defs: { Note: { type: 'string' } },
+          },
+        },
+      },
+    });
+    const result = await complete(input, extensions);
+    expect(result?.options.find(({ label }) => label === 'item')).toEqual({
+      label: 'item',
+      type: 'variable',
+      detail,
+    });
   });
 
   it.each([
@@ -194,13 +228,13 @@ describe('runtime name completions', () => {
         oldResult?.options.find(({ label }) => label === 'axisScale')
       ).toMatchObject({
         type: 'variable',
-        detail: 'runtime global',
+        detail: 'string',
       });
-      const newLabels = (await completeState(newState))?.options.map(
-        ({ label }) => label
-      );
-      expect(newLabels).toContain('axisAngle');
-      expect(newLabels).not.toContain('axisScale');
+      const newOptions = (await completeState(newState))?.options;
+      expect(
+        newOptions?.find(({ label }) => label === 'axisAngle')
+      ).toMatchObject({ type: 'variable', detail: 'unknown' });
+      expect(newOptions?.map(({ label }) => label)).not.toContain('axisScale');
     }
   );
 
@@ -276,7 +310,9 @@ describe('runtime function completions', () => {
       inherited: { $ref: 'Alias' },
       localRef: {
         $ref: '#/$defs/Local',
-        $defs: { Local: { description: 'Local schema description' } },
+        $defs: {
+          Local: { type: 'boolean', description: 'Local schema description' },
+        },
       },
     },
     schemas: {
@@ -356,19 +392,21 @@ describe('runtime function completions', () => {
     });
   });
 
-  it('shows globals’ closest description and inherited deprecation notice', async () => {
+  it('shows globals’ resolved types, closest descriptions and inherited deprecation', async () => {
     const options = (await complete('│', support))?.options;
     expect(options?.find(({ label }) => label === 'direct')).toMatchObject({
       type: 'variable',
-      detail: 'Deprecated',
+      detail: 'null | object (Deprecated)',
       info: 'Local description\nDeprecated: Use Vector',
     });
-    expect(options?.find(({ label }) => label === 'inherited')?.info).toBe(
-      'Alias description\nDeprecated: Use Vector'
-    );
-    expect(options?.find(({ label }) => label === 'localRef')?.info).toBe(
-      'Local schema description'
-    );
+    expect(options?.find(({ label }) => label === 'inherited')).toMatchObject({
+      detail: 'null | object (Deprecated)',
+      info: 'Alias description\nDeprecated: Use Vector',
+    });
+    expect(options?.find(({ label }) => label === 'localRef')).toMatchObject({
+      detail: 'boolean',
+      info: 'Local schema description',
+    });
   });
 
   it('retains signatures under a local alias and honors shadowing', async () => {
@@ -379,7 +417,7 @@ describe('runtime function completions', () => {
     });
     const shadow = await complete('val sketch = 1; ske│', support);
     expect(shadow?.options.filter(({ label }) => label === 'sketch')).toEqual([
-      { label: 'sketch', type: 'variable', detail: 'declared variable' },
+      { label: 'sketch', type: 'variable', detail: 'integer' },
     ]);
   });
 
@@ -554,6 +592,9 @@ describe('runtime function completions', () => {
     expect(
       result?.options.find(({ label }) => label === 'sharedValue')?.info
     ).toBe('sharedValue(): string');
+    expect(
+      result?.options.find(({ label }) => label === 'wrapper')?.detail
+    ).toBe('integer');
     expect(result?.options.find(({ label }) => label === 'alias')?.info).toBe(
       'alias(): string'
     );

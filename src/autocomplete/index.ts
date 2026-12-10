@@ -13,6 +13,7 @@ import {
   visibleBindingsAt,
 } from '../linter/semantics';
 import {
+  getSchemaTypes,
   resolveSchemaReference,
   withIsolatedSchemaRoots,
 } from '../linter/schema';
@@ -77,7 +78,7 @@ export function opelCompletions(runtimeContext: RuntimeContext) {
           );
         }
         return variableCompletion(binding.name, {
-          detail: binding.kind === 'val' ? 'declared variable' : binding.kind,
+          detail: completionBaseType(binding.value, runtime),
         });
       });
       return {
@@ -127,12 +128,36 @@ function globalCompletion(
     },
   });
 
+  const baseType = withIsolatedSchemaRoots(() =>
+    completionBaseType({ schema }, runtime)
+  );
   return variableCompletion(name, {
-    detail: deprecated ? 'Deprecated' : 'runtime global',
+    detail: deprecated ? `${baseType} (Deprecated)` : baseType,
     info:
       [description, deprecationNotice(deprecated)].filter(Boolean).join('\n') ||
       undefined,
   });
+}
+
+function completionBaseType(
+  {
+    schema,
+    root = schema,
+    mayReadNull,
+  }: { schema: OpelSchema; root?: OpelSchema; mayReadNull?: boolean },
+  runtime: OpelRuntime
+): string {
+  const types = getSchemaTypes(schema, root, runtime);
+  if (types.length === 0) {
+    return 'unknown';
+  }
+  if (mayReadNull && !types.includes('null')) {
+    types.push('null');
+  }
+  return types
+    .filter((type) => type !== 'never' || types.length === 1)
+    .sort()
+    .join(' | ');
 }
 
 function functionCompletion(

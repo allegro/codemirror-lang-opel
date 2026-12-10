@@ -108,7 +108,6 @@ type Binding = {
   name: string;
   from: number;
   to: number;
-  kind: 'val' | 'lambda parameter';
   value: Value;
   used: boolean;
 };
@@ -376,7 +375,6 @@ function bindDeclarations(
           name,
           from: nameNode.from,
           to: nameNode.to,
-          kind: 'val',
           value,
           used: false,
         };
@@ -1537,7 +1535,6 @@ function bindLambdaParameters(
       name: ctx.source.slice(param.from, param.to),
       from: param.from,
       to: param.to,
-      kind: 'lambda parameter',
       value: {
         schema: ANY_VALUE_SCHEMA,
         path: { root: `binding:${param.from}`, segments: [] },

@@ -1,5 +1,5 @@
 import type { Diagnostic } from '@codemirror/lint';
-import type { SyntaxNode } from '@lezer/common';
+import type { SyntaxNode, Tree } from '@lezer/common';
 import type {
   OpelCallable,
   OpelMethodReceiver,
@@ -19,6 +19,7 @@ import { isValueCompatibleWithSchema as isSchemaValueCompatible } from './schema
 import {
   isRecord,
   schemaObject,
+  schemaBranchRoot,
   schemaRootFor,
   createUnionSchema,
   createMapLiteralSchema,
@@ -26,8 +27,10 @@ import {
   schemaForAdditionalProperty,
   schemaForNumericMapKey,
   combineSchemaValues,
+  resolveSchemaReference,
   resolveSchemaVariants,
   getSchemaTypes,
+  withIsolatedSchemaRoots,
   schemaAllowsType,
   valueType,
   matchingPatternProperties,
@@ -52,6 +55,7 @@ const EXPRESSION_NODES = new Set<string>([
 // Unknown and impossible values use ANY_VALUE_SCHEMA and NO_VALUES_SCHEMA.
 // Undefined literals are unavailable; errors suppress dependent diagnostics.
 type StablePath = { root: string; segments: string[] };
+const LAMBDA_RETURN_ROOTS = new WeakMap<OpelSignature, OpelSchema>();
 type Value = SchemaValue & {
   callable?: OpelCallable;
   error?: boolean;
@@ -105,7 +109,6 @@ type Binding = {
   name: string;
   from: number;
   to: number;
-  kind: 'val' | 'lambda parameter';
   value: Value;
   used: boolean;
 };
@@ -228,7 +231,20 @@ export function analyzeRuntimeSemantics(
   context: RuntimeContext,
   options: SemanticAnalysisOptions = {}
 ): Diagnostic[] {
-  const ctx: SemanticContext = {
+  const ctx = createSemanticContext(source, context, options);
+  const body = tree.getChild(NODE.Body);
+  if (body) {
+    analyzeScopeBody(body, createEnvironment(), ctx);
+  }
+  return ctx.diagnostics;
+}
+
+function createSemanticContext(
+  source: string,
+  context: RuntimeContext,
+  options: SemanticAnalysisOptions = {}
+): SemanticContext {
+  return {
     source,
     runtime: context.runtime,
     diagnostics: [],
@@ -237,27 +253,96 @@ export function analyzeRuntimeSemantics(
       options.suppressUnknownIdentifierAt ?? new Set(),
     remainingGuardReplays: MAX_SAVED_GUARD_REPLAYS,
   };
-  const body = tree.getChild(NODE.Body);
-  if (body) {
-    analyzeScopeBody(body, createEnvironment(), ctx);
-  }
-  return ctx.diagnostics;
 }
 
-// Infer each initializer before inserting its binding; declarations are visible in source order.
+export function visibleBindingsAt(
+  tree: Tree,
+  source: string,
+  position: number,
+  context: RuntimeContext
+) {
+  const ctx = createSemanticContext(source, context);
+  const path: SyntaxNode[] = [];
+  // Lezer can end an unfinished expression before the whitespace at the cursor.
+  const anchor = source.slice(0, position).trimEnd().length;
+  let node: SyntaxNode | null = tree.resolveInner(anchor, -1);
+  for (; node; node = node.parent) {
+    path.push(node);
+  }
+
+  let env = createEnvironment();
+  for (const node of path.reverse()) {
+    if (node.name === NODE.Body) {
+      bindDeclarations(node, env, ctx, position);
+    } else if (node.name === NODE.FunctionInstantiation) {
+      const arrow = node.getChild(NODE.Arrow);
+      if (arrow && arrow.to <= position) {
+        env = cloneEnvironment(env);
+        bindLambdaParameters(node, env, ctx);
+      }
+    } else if (node.name === NODE.IfExpression) {
+      const test = node.getChild(NODE.Expression);
+      const close = node.getChild(NODE.RParen);
+      if (test && close && close.to <= position) {
+        const condition = conditionFromValue(
+          analyzeBooleanOperand(test, env, ctx),
+          env,
+          ctx.runtime
+        );
+        const otherwise = node.getChild(NODE.Else);
+        env = cloneEnvironment(
+          env,
+          otherwise && otherwise.to <= position
+            ? condition.whenFalse
+            : condition.whenTrue
+        );
+      }
+    }
+  }
+  for (const [name, binding] of env) {
+    env.set(name, { ...binding, value: valueInScope(env, binding.value, ctx) });
+  }
+  return env;
+}
+
 function analyzeScopeBody(
   body: SyntaxNode,
   env: Environment,
   ctx: SemanticContext
 ): Value {
+  const bindings = bindDeclarations(body, env, ctx);
+  const expression = body.getChild(NODE.Expression);
+  const result = expression
+    ? analyzeExpression(expression, env, ctx)
+    : { schema: ANY_VALUE_SCHEMA };
+  addUnusedBindingDiagnostics(bindings, ctx);
+  return result;
+}
+
+// Infer each initializer before inserting its binding; declarations are visible in source order.
+function bindDeclarations(
+  body: SyntaxNode,
+  env: Environment,
+  ctx: SemanticContext,
+  position?: number
+): Binding[] {
   const bindings: Binding[] = [];
   const declarations = body.getChild(NODE.Declarations);
   if (declarations) {
     for (const declaration of declarations.getChildren(NODE.Declaration)) {
+      const expression = declaration.getChild(NODE.Expression);
+      if (
+        position !== undefined &&
+        (declaration.to > position ||
+          (declaration.to === position &&
+            !declaration.getChild(NODE.Semicolon) &&
+            (!expression || expression.to === position)))
+      ) {
+        break;
+      }
       const nameNode = declaration
         .getChild(NODE.VariableName)
         ?.getChild(NODE.Identifier);
-      const expression = declaration.getChild(NODE.Expression);
       let value = expression
         ? analyzeExpression(expression, env, ctx)
         : { schema: ANY_VALUE_SCHEMA };
@@ -291,7 +376,6 @@ function analyzeScopeBody(
           name,
           from: nameNode.from,
           to: nameNode.to,
-          kind: 'val',
           value,
           used: false,
         };
@@ -300,12 +384,7 @@ function analyzeScopeBody(
       }
     }
   }
-  const expression = body.getChild(NODE.Expression);
-  const result = expression
-    ? analyzeExpression(expression, env, ctx)
-    : { schema: ANY_VALUE_SCHEMA };
-  addUnusedBindingDiagnostics(bindings, ctx);
-  return result;
+  return bindings;
 }
 
 function addUnusedBindingDiagnostics(
@@ -1418,6 +1497,31 @@ function analyzeLambda(
   env: Environment,
   ctx: SemanticContext
 ): Value {
+  const body = node.getChild(NODE.FunctionBody);
+  const localEnvironment = cloneEnvironment(env);
+  const bindings = bindLambdaParameters(node, localEnvironment, ctx);
+  const returnValue = body?.firstChild
+    ? analyzeExpression(body.firstChild, localEnvironment, ctx)
+    : { schema: ANY_VALUE_SCHEMA };
+  addUnusedBindingDiagnostics(bindings, ctx);
+  const signature: OpelSignature = {
+    parameters: bindings.map(
+      ({ name }): OpelParameter => ({ name, schema: ANY_VALUE_SCHEMA })
+    ),
+    returns: returnValue.schema,
+  };
+  if (returnValue.mayReadNull) {
+    LAMBDA_RETURN_MAY_READ_NULL.add(signature);
+  }
+  LAMBDA_RETURN_ROOTS.set(signature, schemaRootForValue(returnValue));
+  return callableValue({ signatures: [signature] });
+}
+
+function bindLambdaParameters(
+  node: SyntaxNode,
+  env: Environment,
+  ctx: SemanticContext
+): Binding[] {
   const params = node.getChild(NODE.LambdaParams);
   const singleParam = params
     ?.getChild(NODE.SingleParam)
@@ -1427,17 +1531,11 @@ function analyzeLambda(
     : ((params?.getChild(NODE.MultiParam) ?? params)?.getChildren(
         NODE.Identifier
       ) ?? []);
-  const names = paramNodes.map((param) =>
-    ctx.source.slice(param.from, param.to)
-  );
-  const body = node.getChild(NODE.FunctionBody);
-  const localEnvironment = cloneEnvironment(env);
   const bindings = paramNodes.map(
-    (param, index): Binding => ({
-      name: names[index],
+    (param): Binding => ({
+      name: ctx.source.slice(param.from, param.to),
       from: param.from,
       to: param.to,
-      kind: 'lambda parameter',
       value: {
         schema: ANY_VALUE_SCHEMA,
         path: { root: `binding:${param.from}`, segments: [] },
@@ -1446,22 +1544,9 @@ function analyzeLambda(
     })
   );
   for (const binding of bindings) {
-    localEnvironment.set(binding.name, binding);
+    env.set(binding.name, binding);
   }
-  const returnValue = body?.firstChild
-    ? analyzeExpression(body.firstChild, localEnvironment, ctx)
-    : { schema: ANY_VALUE_SCHEMA };
-  addUnusedBindingDiagnostics(bindings, ctx);
-  const signature: OpelSignature = {
-    parameters: names.map(
-      (name): OpelParameter => ({ name, schema: ANY_VALUE_SCHEMA })
-    ),
-    returns: returnValue.schema,
-  };
-  if (returnValue.mayReadNull) {
-    LAMBDA_RETURN_MAY_READ_NULL.add(signature);
-  }
-  return callableValue({ signatures: [signature] });
+  return bindings;
 }
 
 function analyzePostfixExpression(
@@ -2308,16 +2393,75 @@ function addDiagnostic(
 }
 
 function quoted(value: unknown): string {
+  if (value !== null && typeof value === 'object') {
+    return valueType(value);
+  }
   return typeof value === 'string' ? JSON.stringify(value) : String(value);
 }
 
-// Diagnostic descriptions are presentation only, not a schema normalization step.
+export function completionBaseType(
+  {
+    schema,
+    root = schema,
+    mayReadNull,
+  }: { schema: OpelSchema; root?: OpelSchema; mayReadNull?: boolean },
+  runtime: OpelRuntime
+): string {
+  const types = getSchemaTypes(schema, root, runtime);
+  if (types.length === 0) {
+    return 'unknown';
+  }
+  if (mayReadNull && !types.includes('null')) {
+    types.push('null');
+  }
+  return types
+    .filter((type) => type !== 'never' || types.length === 1)
+    .sort()
+    .join(' | ');
+}
+
+// Show inline compositions without expanding intersections.
+export function completionSchemaDescription(
+  schema: OpelSchema,
+  runtime: OpelRuntime,
+  returnSignature?: OpelSignature
+): string {
+  const root =
+    (returnSignature && LAMBDA_RETURN_ROOTS.get(returnSignature)) ?? schema;
+  const name = schemaDisplayName(schema, runtime);
+  if (name === undefined) {
+    return schemaDescription(schema, root, runtime, new Set(), {
+      remaining: 128,
+    });
+  }
+  if (!returnSignature) {
+    return name;
+  }
+
+  const type = withIsolatedSchemaRoots(() =>
+    completionBaseType(
+      {
+        schema,
+        root,
+        mayReadNull: LAMBDA_RETURN_MAY_READ_NULL.has(returnSignature),
+      },
+      runtime
+    )
+  );
+  return `${name} (${type})`;
+}
+
+// Keep cycle detection local to each path.
 function schemaDescription(
   schema: OpelSchema,
   root: OpelSchema,
   runtime: OpelRuntime,
-  seen = new Set<OpelSchema>()
+  seen: ReadonlySet<OpelSchema> = new Set(),
+  displayBudget?: { remaining: number }
 ): string {
+  if (displayBudget && displayBudget.remaining-- <= 0) {
+    return '…';
+  }
   if (schema === true) {
     return 'unknown';
   }
@@ -2327,27 +2471,61 @@ function schemaDescription(
   if (seen.has(schema)) {
     return 'recursive type';
   }
-  seen.add(schema);
+  const nextSeen = new Set(seen).add(schema);
 
-  const branches = resolveSchemaVariants(schema, root, runtime);
+  const describe = (child: OpelSchema, childRoot: OpelSchema) =>
+    schemaDescription(child, childRoot, runtime, nextSeen, displayBudget);
+  const branches = displayBudget
+    ? [resolveSchemaReference(schema, root, runtime, { readOnly: true })]
+    : resolveSchemaVariants(schema, root, runtime);
   if (branches.length > 1) {
     return branches
-      .map((branch) =>
-        schemaDescription(branch.schema, branch.root, runtime, seen)
-      )
+      .map((branch) => describe(branch.schema, branch.root))
       .join(' | ');
   }
 
-  const resolved = branches[0];
+  const [resolved] = branches;
+  if (!resolved) {
+    return 'never';
+  }
   if (resolved.schema === true) {
     return 'unknown';
   }
   if (resolved.schema === false) {
     return 'never';
   }
+  if (seen.has(resolved.schema)) {
+    return 'recursive type';
+  }
   const object = schemaObject(resolved.schema);
   if (!object) {
     return 'unknown';
+  }
+  nextSeen.add(resolved.schema);
+  if (displayBudget) {
+    const union = object.oneOf ?? object.anyOf;
+    if (Array.isArray(union)) {
+      const members = union.map((child, index) =>
+        describe(child, schemaBranchRoot(object, index, resolved.root))
+      );
+      return (
+        members.filter((member) => member !== 'never').join(' | ') || 'never'
+      );
+    }
+    if (Array.isArray(object.allOf)) {
+      const { allOf, ...own } = object;
+      const members = [...allOf, own]
+        .map((child) => describe(child, resolved.root))
+        .filter((member) => member !== 'unknown');
+      if (members.includes('never')) {
+        return 'never';
+      }
+      return members.length > 1
+        ? members
+            .map((member) => (member.includes(' | ') ? `(${member})` : member))
+            .join(' & ')
+        : (members[0] ?? 'unknown');
+    }
   }
   if (object.const !== undefined) {
     return quoted(object.const);
@@ -2365,14 +2543,15 @@ function schemaDescription(
     typeNames.push('null');
   }
   if (typeNames.length === 1 && typeNames[0] === 'array') {
-    const item = object.items
-      ? schemaDescription(
-          object.items as OpelSchema,
-          object.items as OpelSchema,
-          runtime
-        )
-      : 'unknown';
-    return `${item}[]`;
+    const item =
+      object.items !== undefined
+        ? describe(object.items as OpelSchema, resolved.root)
+        : 'unknown';
+    const element =
+      displayBudget && (item.includes(' | ') || item.includes(' & '))
+        ? `(${item})`
+        : item;
+    return `${element}[]`;
   }
   if (typeNames.length > 0 && !typeNames.includes('object')) {
     return typeNames.join(' | ');
@@ -2389,7 +2568,7 @@ function schemaDescription(
   const propertyText = Object.entries(properties)
     .map(
       ([name, value]) =>
-        `${name}${required.has(name) ? '' : '?'}: ${schemaDescription(value as OpelSchema, value as OpelSchema, runtime)}`
+        `${name}${required.has(name) ? '' : '?'}: ${describe(value as OpelSchema, resolved.root)}`
     )
     .join('; ');
   if (

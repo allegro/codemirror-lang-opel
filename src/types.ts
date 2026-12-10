@@ -49,6 +49,7 @@ export interface OpelSignature {
 
 export interface OpelCallable {
   readonly signatures: readonly OpelSignature[];
+  readonly description?: string;
   readonly deprecated?: boolean | string;
 }
 

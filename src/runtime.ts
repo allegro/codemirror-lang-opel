@@ -98,7 +98,8 @@ function validateSchema(
   schemas: Record<string, unknown>,
   issues: OpelRuntimeIssue[],
   active = new Set<unknown>(),
-  expanding = new Set<unknown>()
+  expanding = new Set<unknown>(),
+  isGlobalValue = false
 ): void {
   if (schema === true || schema === false) {
     return;
@@ -167,7 +168,8 @@ function validateSchema(
           schemas,
           issues,
           active,
-          expanding
+          expanding,
+          isGlobalValue
         );
       }
     } else if (!Object.prototype.hasOwnProperty.call(schemas, schema.$ref)) {
@@ -186,13 +188,23 @@ function validateSchema(
         schemas,
         issues,
         active,
-        expanding
+        expanding,
+        isGlobalValue
       );
     }
   }
 
   validateSchemaKeywords(schema, path, issues);
   if ('callable' in schema) {
+    if (isGlobalValue) {
+      issues.push(
+        issue(
+          'invalid-runtime-entry',
+          `${path}/callable`,
+          'declare global functions in runtime.functions'
+        )
+      );
+    }
     validateCallable(
       schema.callable,
       `${path}/callable`,
@@ -208,7 +220,8 @@ function validateSchema(
     schemas,
     issues,
     active,
-    expanding
+    expanding,
+    isGlobalValue
   );
   expanding.delete(schema);
   active.delete(schema);
@@ -299,7 +312,8 @@ function validateSchemaChildren(
   schemas: Record<string, unknown>,
   issues: OpelRuntimeIssue[],
   active: Set<unknown>,
-  expanding: Set<unknown>
+  expanding: Set<unknown>,
+  isGlobalValue: boolean
 ): void {
   for (const key of [
     'properties',
@@ -346,6 +360,7 @@ function validateSchemaChildren(
       new Set()
     );
   }
+  // Composed schemas describe the same value as their parent schema.
   for (const key of ['oneOf', 'anyOf', 'allOf']) {
     if (key in schema && !Array.isArray(schema[key])) {
       issues.push(
@@ -361,7 +376,8 @@ function validateSchemaChildren(
           schemas,
           issues,
           active,
-          expanding
+          expanding,
+          isGlobalValue
         )
       );
     }
@@ -527,7 +543,10 @@ export function createRuntimeContext(
       `/globals/${pointerSegment(name)}`,
       globals[name] as Record<string, unknown>,
       schemas,
-      issues
+      issues,
+      new Set(),
+      new Set(),
+      true
     );
   }
   for (const name of Object.keys(functions)) {

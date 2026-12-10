@@ -19,7 +19,7 @@ export interface EditorConfig {
   doc: string;
   /** Whether to enable the OPEL linter (default: true). */
   enableLinter?: boolean;
-  /** Runtime metadata consumed by the linter. */
+  /** Runtime metadata used by lint and autocomplete. */
   runtime?: OpelRuntime;
   /** Extra CodeMirror extensions to layer on top. */
   extraExtensions?: Extension[];
@@ -45,7 +45,7 @@ function createStorySource({
     return `const opelCode = ${toTemplateLiteral(doc)};\n\n${runtimeDeclaration}const extensions = opelExtensions(${runtime ? '{ runtime }' : ''});`;
   }
 
-  return `const opelCode = ${toTemplateLiteral(doc)};\n\nconst extensions = [\n  opel(),\n];`;
+  return `const opelCode = ${toTemplateLiteral(doc)};\n\n${runtimeDeclaration}const extensions = [\n  opel(${runtime ? '{ runtime }' : ''}),\n];`;
 }
 
 /** Creates a self-contained CodeMirror editor element for use in stories. */
@@ -74,7 +74,7 @@ export function createEditor({
     tooltips({ parent: document.body }),
     ...(enableLinter
       ? opelExtensions({ enableLinter, includeLintGutter: true, runtime })
-      : [opel()]),
+      : [opel({ runtime })]),
     ...extraExtensions,
   ];
 

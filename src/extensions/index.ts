@@ -1,7 +1,8 @@
 import { linter, lintGutter } from '@codemirror/lint';
 import type { Extension } from '@codemirror/state';
-import { opel } from '../language';
-import { opelLinter } from '../linter';
+import { createOpelLanguageSupport } from '../language';
+import { createOpelLintSource } from '../linter';
+import { createRuntimeContext } from '../runtime';
 import type { OpelExtensionsOptions } from '../types';
 
 /// OPEL language and lint extensions configured from one shared options object.
@@ -9,15 +10,22 @@ export function opelExtensions(
   options: OpelExtensionsOptions = {}
 ): Extension[] {
   const { enableLinter = true, includeLintGutter = true } = options;
-
-  const extensions: Extension[] = [opel()];
+  const runtimeContext = createRuntimeContext(
+    options.runtime,
+    options.onRuntimeIssues
+  );
+  const extensions: Extension[] = [createOpelLanguageSupport(runtimeContext)];
 
   if (enableLinter) {
     if (includeLintGutter) {
       extensions.push(lintGutter());
     }
 
-    extensions.push(linter(opelLinter(options)));
+    extensions.push(
+      linter(
+        createOpelLintSource(runtimeContext, options.warnOnLambdaDefinitions)
+      )
+    );
   }
 
   return extensions;

@@ -2494,25 +2494,30 @@ function quoted(value: unknown): string {
   return typeof value === 'string' ? JSON.stringify(value) : String(value);
 }
 
+type CompletionValue = Pick<Value, 'schema' | 'root' | 'mayReadNull'>;
+
 export function completionBaseType(
-  {
-    schema,
-    root = schema,
-    mayReadNull,
-  }: { schema: OpelSchema; root?: OpelSchema; mayReadNull?: boolean },
+  value: CompletionValue | readonly CompletionValue[],
   runtime: OpelRuntime
 ): string {
-  const types = getSchemaTypes(schema, root, runtime);
-  if (types.length === 0) {
-    return 'unknown';
+  const values = 'schema' in value ? [value] : value;
+  const types = new Set<string>();
+  for (const { schema, root = schema, mayReadNull } of values) {
+    const resolved = getSchemaTypes(schema, root, runtime);
+    if (resolved.length === 0) {
+      return 'unknown';
+    }
+    for (const type of resolved) {
+      types.add(type);
+    }
+    if (mayReadNull) {
+      types.add('null');
+    }
   }
-  if (mayReadNull && !types.includes('null')) {
-    types.push('null');
+  if (types.size > 1) {
+    types.delete('never');
   }
-  return types
-    .filter((type) => type !== 'never' || types.length === 1)
-    .sort()
-    .join(' | ');
+  return [...types].sort().join(' | ') || 'unknown';
 }
 
 // Show inline compositions without expanding intersections.

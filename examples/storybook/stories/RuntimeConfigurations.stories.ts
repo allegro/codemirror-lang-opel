@@ -1,3 +1,5 @@
+import { startCompletion } from '@codemirror/autocomplete';
+import { EditorView } from '@codemirror/view';
 import type { Meta, StoryObj } from '@storybook/html';
 import type { OpelRuntime, OpelSchema } from '../../../src';
 import { createEditorStory } from './editor';
@@ -131,12 +133,13 @@ const geometryRuntime: OpelRuntime = {
     Shape: {
       oneOf: [{ $ref: 'Circle' }, { $ref: 'Square' }, { type: 'null' }],
     },
+    Radius: { type: 'number' },
     Circle: {
       type: 'object',
       properties: {
         id: { type: 'string' },
         kind: { type: 'string', const: 'circle' },
-        radius: { type: 'number' },
+        radius: { $ref: 'Radius' },
       },
       required: ['id', 'kind', 'radius'],
       additionalProperties: false,
@@ -253,6 +256,28 @@ else
   item.side`,
     runtime: geometryRuntime,
   }),
+};
+
+export const DotCompletion: StoryObj = {
+  name: 'Dot completion',
+  ...createEditorStory({
+    doc: `val item = sketch(1);
+if (item != null && item.kind == 'circle')
+  item.
+else
+  null`,
+    enableLinter: false,
+    runtime: geometryRuntime,
+  }),
+  play({ canvasElement }) {
+    const editor = canvasElement.querySelector<HTMLElement>('.cm-editor');
+    const view = editor && EditorView.findFromDOM(editor);
+    if (view) {
+      view.dispatch({ selection: { anchor: view.state.doc.line(3).to } });
+      view.focus();
+      startCompletion(view);
+    }
+  },
 };
 
 export const NestedShapeAlias: StoryObj = {

@@ -680,6 +680,64 @@ describe('runtime member completions', () => {
     }
   );
 
+  it('shows resolved base types for field completions', async () => {
+    const runtime: OpelRuntime = {
+      globals: {
+        value: {
+          properties: {
+            count: { $ref: 'CountAlias' },
+            enabled: { $ref: '#/$defs/Flag' },
+            label: { const: 'sample' },
+            rate: { type: 'number' },
+            rows: { $ref: 'Rows' },
+            settings: { $ref: 'Settings' },
+            empty: { type: 'null' },
+            optionalCount: { anyOf: [{ $ref: 'Count' }, { type: 'null' }] },
+            unspecified: true,
+            impossible: false,
+            retired: { type: 'integer', deprecated: 'Use count' },
+          },
+          $defs: { Flag: { type: 'boolean' } },
+        },
+        mixed: {
+          oneOf: [
+            { properties: { id: { $ref: 'Count' }, note: { type: 'string' } } },
+            { properties: { id: { type: 'string' }, note: { $ref: 'Note' } } },
+            { properties: { id: false, note: { type: 'string' } } },
+          ],
+        },
+      },
+      schemas: {
+        CountAlias: { $ref: 'Count' },
+        Count: { type: 'integer' },
+        Note: { description: 'Unconstrained note' },
+        Rows: { items: { $ref: 'Settings' } },
+        Settings: { properties: {} },
+      },
+    };
+    const extensions = opel({ runtime });
+    const fields = (await complete('value.│', extensions))?.options ?? [];
+    expect(
+      Object.fromEntries(fields.map(({ label, detail }) => [label, detail]))
+    ).toEqual({
+      count: 'integer',
+      enabled: 'boolean',
+      label: 'string',
+      rate: 'number',
+      rows: 'array',
+      settings: 'object',
+      empty: 'null',
+      optionalCount: 'integer | null',
+      unspecified: 'unknown',
+      impossible: 'never',
+      retired: 'integer (Deprecated)',
+    });
+    expect((await complete('mixed.│', extensions))?.options).toMatchObject([
+      { label: 'id', detail: 'integer | string' },
+      { label: 'note', detail: 'unknown' },
+    ]);
+  });
+
   const vectorRuntime: OpelRuntime = {
     globals: {
       items: { type: 'array', items: { $ref: 'RotatedVector' } },
@@ -714,6 +772,15 @@ describe('runtime member completions', () => {
     },
   };
 
+  it('shows the resolved base type of a named method return', async () => {
+    const options = (
+      await complete('vector().│', opel({ runtime: vectorRuntime }))
+    )?.options;
+    expect(options?.find(({ label }) => label === 'rotate')?.info).toBe(
+      'rotate(number): RotatedVector (object)'
+    );
+  });
+
   it.each(['vector().rotate(1)', 'items[index]'])(
     'completes fields and methods on the result of %s',
     async (receiver) => {
@@ -723,10 +790,12 @@ describe('runtime member completions', () => {
       expect(state.sliceDoc(result?.from ?? 0, state.selection.main.head)).toBe(
         'si'
       );
-      expect(result?.options.map(({ label, type }) => [label, type])).toEqual([
-        ['angle', 'property'],
-        ['size', 'property'],
-        ['size', 'method'],
+      expect(
+        result?.options.map(({ label, type, detail }) => [label, type, detail])
+      ).toEqual([
+        ['angle', 'property', 'number'],
+        ['size', 'property', 'number'],
+        ['size', 'method', 'method'],
       ]);
       const field = await applyCompletion(state, 'size', 'property');
       expect(field.doc.toString()).toBe(`${receiver}.size`);

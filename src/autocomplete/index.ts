@@ -9,11 +9,11 @@ import type {
   CompletionResult,
 } from '@codemirror/autocomplete';
 import {
+  completionBaseType,
   completionSchemaDescription,
   visibleBindingsAt,
 } from '../linter/semantics';
 import {
-  getSchemaTypes,
   resolveSchemaReference,
   withIsolatedSchemaRoots,
 } from '../linter/schema';
@@ -137,27 +137,6 @@ function globalCompletion(
       [description, deprecationNotice(deprecated)].filter(Boolean).join('\n') ||
       undefined,
   });
-}
-
-function completionBaseType(
-  {
-    schema,
-    root = schema,
-    mayReadNull,
-  }: { schema: OpelSchema; root?: OpelSchema; mayReadNull?: boolean },
-  runtime: OpelRuntime
-): string {
-  const types = getSchemaTypes(schema, root, runtime);
-  if (types.length === 0) {
-    return 'unknown';
-  }
-  if (mayReadNull && !types.includes('null')) {
-    types.push('null');
-  }
-  return types
-    .filter((type) => type !== 'never' || types.length === 1)
-    .sort()
-    .join(' | ');
 }
 
 function functionCompletion(

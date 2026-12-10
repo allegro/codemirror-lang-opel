@@ -212,6 +212,7 @@ function fieldCompletion(
   definitions: SchemaResolution[],
   runtime: OpelRuntime
 ): Completion {
+  const baseType = completionBaseType(definitions, runtime);
   const details = definitions.map(({ schema, root }) =>
     schemaDetails(schema, root, runtime)
   );
@@ -226,7 +227,7 @@ function fieldCompletion(
   return {
     label: name,
     type: 'property',
-    detail: notices.size ? 'Deprecated field' : 'field',
+    detail: notices.size ? `${baseType} (Deprecated)` : baseType,
     info:
       [...[...descriptions].sort(), ...[...notices].sort()].join('\n') ||
       undefined,

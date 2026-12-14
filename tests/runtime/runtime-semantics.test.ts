@@ -1232,6 +1232,37 @@ describe('runtime-aware semantics', () => {
     );
   });
 
+  it('rejects a high-precision fractional literal for an integer parameter', () => {
+    const diagnostics = lint(
+      "val text = 'sample'; substr(text, text.length() - 1.00000000000000001)",
+      integerSubstrOptions
+    );
+
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0].message).toContain(
+      'not assignable to parameter of type \'integer\''
+    );
+  });
+
+  it('does not preserve integer arithmetic for an unconstrained schema alternative', () => {
+    const diagnostics = lint(
+      "val text = 'sample'; substr(text, possibleNumber - 1)",
+      {
+        runtime: {
+          ...integerSubstrOptions.runtime,
+          globals: {
+            possibleNumber: { anyOf: [{ type: 'integer' }, {}] },
+          },
+        },
+      }
+    );
+
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0].message).toContain(
+      'not assignable to parameter of type \'integer\''
+    );
+  });
+
   it('reports arithmetic applied to booleans on either side', () => {
     for (const expression of ['true + false', 'true + 1', '1 + false']) {
       const diagnostics = lint(expression, { runtime });

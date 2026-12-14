@@ -436,12 +436,18 @@ function analyzeExpression(
     case NODE.StringLiteral: {
       const literal = readLiteralValue(node, ctx.source);
       if (literal.hasLiteralValue) {
+        const numericText =
+          node.name === NODE.Number
+            ? ctx.source.slice(node.from, node.to)
+            : undefined;
         return {
-          schema: { type: valueType(literal.value) as OpelPrimitive },
+          schema: {
+            type: (numericText
+              ? numericLiteralType(numericText)
+              : valueType(literal.value)) as OpelPrimitive,
+          },
           literal: literal.value,
-          ...(node.name === NODE.Number
-            ? { numericText: ctx.source.slice(node.from, node.to) }
-            : {}),
+          ...(numericText ? { numericText } : {}),
         };
       }
       break;
@@ -495,11 +501,18 @@ function analyzeUnary(
   }
   if (typeof operand.literal === 'number') {
     const literal = -operand.literal;
+    const numericText = operand.numericText
+      ? `-${operand.numericText}`
+      : undefined;
     return {
-      schema: { type: valueType(literal) as OpelPrimitive },
+      schema: {
+        type: (numericText
+          ? numericLiteralType(numericText)
+          : valueType(literal)) as OpelPrimitive,
+      },
       literal,
       error: operand.error,
-      numericText: operand.numericText ? `-${operand.numericText}` : undefined,
+      numericText,
     };
   }
   let schema: OpelSchema = true;
@@ -1762,10 +1775,11 @@ function analyzeAtom(
   const number = node.getChild(NODE.Number);
   if (number) {
     const value = readLiteralValue(number, ctx.source).value;
+    const numericText = ctx.source.slice(number.from, number.to);
     return {
-      schema: { type: valueType(value) as OpelPrimitive },
+      schema: { type: numericLiteralType(numericText) as OpelPrimitive },
       literal: value,
-      numericText: ctx.source.slice(number.from, number.to),
+      numericText,
     };
   }
   const string = node.getChild(NODE.StringLiteral);
@@ -2277,12 +2291,18 @@ function evaluateLogicalCondition(
 
 function allOperandsAreIntegers(values: Value[], runtime: OpelRuntime): boolean {
   return values.every((value) => {
-    const types = getSchemaTypes(
+    const variants = resolveSchemaVariants(
       value.schema,
       schemaRootForValue(value),
       runtime
     );
-    return types.length > 0 && types.every((type) => type === 'integer');
+    return (
+      variants.length > 0 &&
+      variants.every((variant) => {
+        const types = getSchemaTypes(variant.schema, variant.root, runtime);
+        return types.length > 0 && types.every((type) => type === 'integer');
+      })
+    );
   });
 }
 
@@ -2805,6 +2825,13 @@ function readLiteralValue(
     }
   }
   return { hasLiteralValue: false };
+}
+
+function numericLiteralType(source: string): 'integer' | 'number' {
+  const fractionalDigits = source.match(/\.(\d+)$/)?.[1];
+  return fractionalDigits && /[1-9]/.test(fractionalDigits)
+    ? 'number'
+    : 'integer';
 }
 
 function staticStringKey(node: SyntaxNode, source: string): string | undefined {

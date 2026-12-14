@@ -1317,6 +1317,46 @@ describe('runtime-aware semantics', () => {
     }
   );
 
+  it.each(["y + '2'", 'y + numericText', 'y + text'])(
+    'keeps a numeric result possible in %s without accepting it as a number',
+    (expression) => {
+      expect(
+        lint(`numeric(${expression})`, {
+          runtime: {
+            globals: {
+              y: { anyOf: [{ type: 'string' }, true] },
+              numericText: { enum: ['!', '2'] },
+              text: { type: 'string' },
+            },
+            functions: {
+              numeric: {
+                signatures: [
+                  { parameters: [{ schema: { type: 'number' } }], returns: true },
+                ],
+              },
+            },
+          },
+        })
+      ).toEqual([
+        expect.objectContaining({
+          message:
+            "Type mismatch: argument of type 'number | string' is not assignable to parameter of type 'number'.",
+        }),
+      ]);
+    }
+  );
+
+  it.each(["2 + '2'", "'2' + 2"])(
+    'rejects known mixed operand types in %s',
+    (expression) => {
+      expect(lint(expression)).toEqual([
+        expect.objectContaining({
+          message: expect.stringContaining("Operator '+' cannot be applied"),
+        }),
+      ]);
+    }
+  );
+
   it('reports arithmetic applied to booleans on either side', () => {
     for (const expression of ['true + false', 'true + 1', '1 + false']) {
       const diagnostics = lint(expression, { runtime });

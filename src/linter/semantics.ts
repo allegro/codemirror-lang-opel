@@ -2349,12 +2349,17 @@ function arithmeticResultSchema(
       return ANY_VALUE_SCHEMA;
     }
     if (operandTypes.some(({ hasUnknown }) => hasUnknown)) {
-      const hasStringOperand = operandTypes.some(
-        ({ types, hasUnknown }) =>
-          !hasUnknown && types.every((type) => type === 'string')
-      );
-      // A host's implicit conversions can make mixed addition concatenate.
-      return { type: hasStringOperand ? 'string' : ['number', 'string'] };
+      const [leftTypes, rightTypes] = operandTypes;
+      const leftIsString =
+        !leftTypes.hasUnknown &&
+        leftTypes.types.every((type) => type === 'string');
+      const rightIsString =
+        !rightTypes.hasUnknown &&
+        rightTypes.types.every((type) => type === 'string');
+      // Opbox can convert the string on the right when the left value is numeric.
+      const alwaysConcatenates =
+        leftIsString || (rightIsString && !couldBeDecimalString(right, runtime));
+      return { type: alwaysConcatenates ? 'string' : ['number', 'string'] };
     }
     if (operandTypes.every(({ types }) => types.includes('string'))) {
       return { type: 'string' };
@@ -2368,6 +2373,33 @@ function arithmeticResultSchema(
       types.every((type) => type === 'integer')
   );
   return { type: bothIntegers ? 'integer' : 'number' };
+}
+
+const DECIMAL_STRING = new RegExp(
+  '^[+-]?(?:\\p{Nd}+(?:\\.\\p{Nd}*)?|\\.\\p{Nd}+)(?:[eE][+-]?\\p{Nd}+)?$',
+  'u'
+);
+
+function couldBeDecimalString(value: Value, runtime: OpelRuntime): boolean {
+  const isDecimal = (literal: unknown) =>
+    typeof literal === 'string' && DECIMAL_STRING.test(literal);
+  if (value.literal !== undefined) {
+    return isDecimal(value.literal);
+  }
+  return resolveSchemaVariants(
+    value.schema,
+    schemaRootForValue(value),
+    runtime
+  ).some(({ schema }) => {
+    const constraints = schemaObject(schema);
+    if (!constraints) {
+      return schema === true;
+    }
+    if (constraints.const !== undefined) {
+      return isDecimal(constraints.const);
+    }
+    return !Array.isArray(constraints.enum) || constraints.enum.some(isDecimal);
+  });
 }
 
 function hasInvalidFunctionOperand(

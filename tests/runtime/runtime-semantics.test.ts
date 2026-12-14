@@ -1217,6 +1217,9 @@ describe('runtime-aware semantics', () => {
         integerSubstrOptions
       )
     ).toEqual([]);
+    expect(
+      lint("substr('sample', 2 + 3 * 4 - 1)", integerSubstrOptions)
+    ).toEqual([]);
   });
 
   it('rejects fractional results and division for integer parameters', () => {
@@ -1268,35 +1271,37 @@ describe('runtime-aware semantics', () => {
     }
   );
 
-  it('accepts a chain ending in subtraction for a number parameter', () => {
-    expect(
-      lint('numeric(possibleNumber + 1 - 1)', {
-        runtime: {
-          globals: possibleNumberSubstrOptions.runtime.globals,
-          functions: {
-            numeric: {
-              signatures: [
-                { parameters: [{ schema: { type: 'number' } }], returns: true },
-              ],
+  it.each([
+    'numeric(possibleNumber + 1 - 1)',
+    'numeric((possibleNumber + 1) - 1)',
+  ])(
+    'rejects subtraction from an ambiguous intermediate result in %s',
+    (source) => {
+      const from = source.lastIndexOf('-');
+      expect(
+        lint(source, {
+          runtime: {
+            globals: possibleNumberSubstrOptions.runtime.globals,
+            functions: {
+              numeric: {
+                signatures: [
+                  { parameters: [{ schema: { type: 'number' } }], returns: true },
+                ],
+              },
             },
           },
+        })
+      ).toEqual([
+        {
+          from,
+          to: from + 1,
+          severity: 'error',
+          message:
+            "Operator '-' cannot be applied to types 'number | string' and 'integer'. Expected both sides to be numbers.",
         },
-      })
-    ).toEqual([]);
-  });
-
-  it('rejects a potentially fractional chain ending in subtraction for an integer parameter', () => {
-    expect(
-      lint(
-        "substr('sample', possibleNumber + 1 - 1)",
-        possibleNumberSubstrOptions
-      )
-    ).toEqual([
-      expect.objectContaining({
-        message: "Type mismatch: argument of type 'number' is not assignable to parameter of type 'integer'.",
-      }),
-    ]);
-  });
+      ]);
+    }
+  );
 
   it.each([
     ['substr(possibleNumber + 1, 0)', 'string'],

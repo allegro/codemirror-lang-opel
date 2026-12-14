@@ -2100,20 +2100,12 @@ function analyzeOperators(
   }
   if (parts.length > 0) {
     const values = parts.map((part) => analyzeExpression(part, env, ctx));
-    const isAdditionSubtraction =
-      node.name === NODE.AdditionSubtractionExpression;
-    const lastAddition = isAdditionSubtraction
-      ? node.getChildren(NODE.Plus).pop()
-      : undefined;
-    const lastSubtraction = isAdditionSubtraction
-      ? node.getChildren(NODE.Minus).pop()
-      : undefined;
-    const isMultiplicationDivision =
-      node.name === NODE.MultiplicationDivisionExpression;
-    const hasMultiplication =
-      isMultiplicationDivision && node.getChildren(NODE.Multiply).length > 0;
-    const hasDivision =
-      isMultiplicationDivision && node.getChildren(NODE.Divide).length > 0;
+    if (
+      node.name === NODE.AdditionSubtractionExpression ||
+      node.name === NODE.MultiplicationDivisionExpression
+    ) {
+      return analyzeArithmetic(node, values, ctx);
+    }
     if (node.name === NODE.RelationalExpression) {
       const operators = [
         ...node.getChildren(NODE.GreaterThan),
@@ -2147,52 +2139,6 @@ function analyzeOperators(
           ...(condition ? { condition: { evaluate: condition } } : {}),
         };
       }
-    }
-    if (isAdditionSubtraction || isMultiplicationDivision) {
-      if (validateArithmeticOperands(node, values, ctx)) {
-        return { schema: ANY_VALUE_SCHEMA, error: true };
-      }
-    }
-    if (hasDivision) {
-      return { schema: { type: 'number' } };
-    }
-    if (lastAddition || lastSubtraction || hasMultiplication) {
-      const operandTypes = values.map((value) =>
-        valueTypeAlternatives(value, ctx.runtime)
-      );
-      const endsWithAddition =
-        lastAddition !== undefined &&
-        (!lastSubtraction || lastAddition.from > lastSubtraction.from);
-      if (endsWithAddition) {
-        if (operandTypes.some(({ types }) => types.length === 0)) {
-          return { schema: true };
-        }
-        if (operandTypes.some(({ hasUnknown }) => hasUnknown)) {
-          const hasStringOperand = operandTypes.some(
-            ({ types, hasUnknown }) =>
-              !hasUnknown && types.every((type) => type === 'string')
-          );
-          // A host's implicit conversions can make mixed addition concatenate.
-          return {
-            schema: {
-              type:
-                hasStringOperand && !lastSubtraction
-                  ? 'string'
-                  : ['number', 'string'],
-            },
-          };
-        }
-        if (operandTypes.every(({ types }) => types.includes('string'))) {
-          return { schema: { type: 'string' } };
-        }
-      }
-      const allOperandsAreIntegers = operandTypes.every(
-        ({ types, hasUnknown }) =>
-          !hasUnknown &&
-          types.length > 0 &&
-          types.every((type) => type === 'integer')
-      );
-      return { schema: { type: allOperandsAreIntegers ? 'integer' : 'number' } };
     }
     return values[values.length - 1];
   }
@@ -2308,72 +2254,120 @@ function evaluateLogicalCondition(
   return condition;
 }
 
-// Every pair of known union alternatives must accept the operator; unknown types stay permissive.
-function validateArithmeticOperands(
+function analyzeArithmetic(
   node: SyntaxNode,
   values: Value[],
   ctx: SemanticContext
-): boolean {
+): Value {
   const operators = [
     ...node.getChildren(NODE.Plus),
     ...node.getChildren(NODE.Minus),
     ...node.getChildren(NODE.Multiply),
     ...node.getChildren(NODE.Divide),
   ].sort((left, right) => left.from - right.from);
-  let invalid = false;
 
+  // Operators at the same precedence use the preceding result as their left operand.
+  let result = values[0];
   for (let index = 0; index < operators.length; index++) {
     const operator = operators[index];
-    const left = values[index];
     const right = values[index + 1];
-    if (!left || !right) {
-      continue;
+    if (!right) {
+      break;
     }
-    if (hasInvalidFunctionOperand([left, right], ctx.runtime)) {
-      addInvalidFunctionOperandDiagnostic(operator, ctx);
-      invalid = true;
-      continue;
-    }
-
-    const leftTypes = getSchemaTypes(
-      left.schema,
-      schemaRootForValue(left),
-      ctx.runtime
-    );
-    const rightTypes = getSchemaTypes(
-      right.schema,
-      schemaRootForValue(right),
-      ctx.runtime
-    );
-    const knownLeftTypes = leftTypes.filter((type) => type !== 'never');
-    const knownRightTypes = rightTypes.filter((type) => type !== 'never');
     if (
-      knownLeftTypes.length === 0 ||
-      knownRightTypes.length === 0 ||
-      knownLeftTypes.every((leftType) =>
-        knownRightTypes.every((rightType) =>
-          isValidArithmeticPair(operator.name, leftType, rightType)
-        )
-      )
+      result.error ||
+      right.error ||
+      hasInvalidArithmeticOperands(operator, result, right, ctx)
     ) {
-      continue;
+      return { schema: ANY_VALUE_SCHEMA, error: true };
     }
-
-    const operatorText = ctx.source.slice(operator.from, operator.to);
-    const expected =
-      operatorText === '+'
-        ? 'both sides to be numbers or both strings (hint: use toString() on one side if needed)'
-        : 'both sides to be numbers';
-    addDiagnostic(
-      operator,
-      'error',
-      `Operator '${operatorText}' cannot be applied to types '${valueDescription(left, ctx)}' and '${valueDescription(right, ctx)}'. Expected ${expected}.`,
-      ctx.diagnostics
-    );
-    invalid = true;
+    result = {
+      schema: arithmeticResultSchema(operator.name, result, right, ctx.runtime),
+    };
   }
 
-  return invalid;
+  return result;
+}
+
+// Every pair of known union alternatives must accept the operator; unknown types stay permissive.
+function hasInvalidArithmeticOperands(
+  operator: SyntaxNode,
+  left: Value,
+  right: Value,
+  ctx: SemanticContext
+): boolean {
+  if (hasInvalidFunctionOperand([left, right], ctx.runtime)) {
+    addInvalidFunctionOperandDiagnostic(operator, ctx);
+    return true;
+  }
+
+  const knownTypes = (value: Value) =>
+    getSchemaTypes(value.schema, schemaRootForValue(value), ctx.runtime).filter(
+      (type) => type !== 'never'
+    );
+  const leftTypes = knownTypes(left);
+  const rightTypes = knownTypes(right);
+  if (
+    leftTypes.every((leftType) =>
+      rightTypes.every((rightType) =>
+        isValidArithmeticPair(operator.name, leftType, rightType)
+      )
+    )
+  ) {
+    return false;
+  }
+
+  const operatorText = ctx.source.slice(operator.from, operator.to);
+  const expected =
+    operator.name === NODE.Plus
+      ? 'both sides to be numbers or both strings (hint: use toString() on one side if needed)'
+      : 'both sides to be numbers';
+  addDiagnostic(
+    operator,
+    'error',
+    `Operator '${operatorText}' cannot be applied to types '${valueDescription(left, ctx)}' and '${valueDescription(right, ctx)}'. Expected ${expected}.`,
+    ctx.diagnostics
+  );
+  return true;
+}
+
+function arithmeticResultSchema(
+  operatorName: string,
+  left: Value,
+  right: Value,
+  runtime: OpelRuntime
+): OpelSchema {
+  if (operatorName === NODE.Divide) {
+    return { type: 'number' };
+  }
+
+  const operandTypes = [left, right].map((value) =>
+    valueTypeAlternatives(value, runtime)
+  );
+  if (operatorName === NODE.Plus) {
+    if (operandTypes.some(({ types }) => types.length === 0)) {
+      return ANY_VALUE_SCHEMA;
+    }
+    if (operandTypes.some(({ hasUnknown }) => hasUnknown)) {
+      const hasStringOperand = operandTypes.some(
+        ({ types, hasUnknown }) =>
+          !hasUnknown && types.every((type) => type === 'string')
+      );
+      // A host's implicit conversions can make mixed addition concatenate.
+      return { type: hasStringOperand ? 'string' : ['number', 'string'] };
+    }
+    if (operandTypes.every(({ types }) => types.includes('string'))) {
+      return { type: 'string' };
+    }
+  }
+
+  const bothIntegers = operandTypes.every(
+    ({ types, hasUnknown }) =>
+      !hasUnknown &&
+      types.length > 0 &&
+      types.every((type) => type === 'integer')
+  );
+  return { type: bothIntegers ? 'integer' : 'number' };
 }
 
 function hasInvalidFunctionOperand(

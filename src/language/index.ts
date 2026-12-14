@@ -9,6 +9,8 @@ import {
   LanguageSupport,
 } from '@codemirror/language';
 import { autocompletion } from '@codemirror/autocomplete';
+import { Prec } from '@codemirror/state';
+import { EditorView } from '@codemirror/view';
 import { opelCompletions } from '../autocomplete';
 import { createRuntimeContext } from '../runtime';
 import type { RuntimeContext } from '../runtime';
@@ -62,10 +64,17 @@ export const opelLanguage = LRLanguage.define({
   },
 });
 
+const completionInfoTheme = Prec.lowest(
+  EditorView.theme({
+    '.cm-completionInfo': { overflowWrap: 'anywhere' },
+  })
+);
+
 export function createOpelLanguageSupport(runtimeContext: RuntimeContext) {
   return new LanguageSupport(opelLanguage, [
     opelLanguage.data.of({ autocomplete: opelCompletions(runtimeContext) }),
     autocompletion(),
+    completionInfoTheme,
   ]);
 }
 

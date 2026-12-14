@@ -1272,16 +1272,21 @@ describe('runtime-aware semantics', () => {
   );
 
   it.each([
-    'numeric(possibleNumber + 1 - 1)',
-    'numeric((possibleNumber + 1) - 1)',
+    ['numeric(possibleNumber + 1 - 1)', 'number | string'],
+    ['numeric((possibleNumber + 1) - 1)', 'number | string'],
+    ["numeric(selector + '!' - 1)", 'string'],
+    ["numeric((selector + '!') - 1)", 'string'],
   ])(
-    'rejects subtraction from an ambiguous intermediate result in %s',
-    (source) => {
+    'rejects subtraction when the intermediate result may be a string in %s',
+    (source, intermediateType) => {
       const from = source.lastIndexOf('-');
       expect(
         lint(source, {
           runtime: {
-            globals: possibleNumberSubstrOptions.runtime.globals,
+            globals: {
+              ...possibleNumberSubstrOptions.runtime.globals,
+              selector: true,
+            },
             functions: {
               numeric: {
                 signatures: [
@@ -1296,8 +1301,7 @@ describe('runtime-aware semantics', () => {
           from,
           to: from + 1,
           severity: 'error',
-          message:
-            "Operator '-' cannot be applied to types 'number | string' and 'integer'. Expected both sides to be numbers.",
+          message: `Operator '-' cannot be applied to types '${intermediateType}' and 'integer'. Expected both sides to be numbers.`,
         },
       ]);
     }
@@ -1317,7 +1321,15 @@ describe('runtime-aware semantics', () => {
     }
   );
 
-  it.each(["y + '2'", 'y + numericText', 'y + text'])(
+  it.each([
+    "y + '2'",
+    "'2' + y",
+    'y + numericText',
+    'y + text',
+    "y + '1E2147483648'",
+    "y + '1.0E2147483649'",
+    "y + '1E٢١٤٧٤٨٣٦٤٨'",
+  ])(
     'keeps a numeric result possible in %s without accepting it as a number',
     (expression) => {
       expect(
@@ -1345,6 +1357,22 @@ describe('runtime-aware semantics', () => {
       ]);
     }
   );
+
+  it.each([
+    "y + '1E2147483649'",
+    "'1E2147483649' + y",
+    "y + '1.2E-2147483647'",
+    "y + '1E٢١٤٧٤٨٣٦٤٩'",
+  ])('infers a string when the decimal scale overflows in %s', (expression) => {
+    expect(
+      lint(`substr(${expression}, 0)`, {
+        runtime: {
+          ...integerSubstrOptions.runtime,
+          globals: { y: { anyOf: [{ type: 'string' }, true] } },
+        },
+      })
+    ).toEqual([]);
+  });
 
   it.each(["2 + '2'", "'2' + 2"])(
     'rejects known mixed operand types in %s',

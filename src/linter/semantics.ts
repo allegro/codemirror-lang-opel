@@ -2341,25 +2341,36 @@ function arithmeticResultSchema(
     return { type: 'number' };
   }
 
-  const operandTypes = [left, right].map((value) =>
+  const operands = [left, right];
+  const operandTypes = operands.map((value) =>
     valueTypeAlternatives(value, runtime)
   );
   if (operatorName === NODE.Plus) {
+    const hasUnknown = operandTypes.some((operand) => operand.hasUnknown);
+    if (hasUnknown) {
+      const stringOperand = operands.find((_, index) => {
+        const { types, hasUnknown } = operandTypes[index];
+        return (
+          !hasUnknown &&
+          types.length > 0 &&
+          types.every((type) => type === 'string')
+        );
+      });
+      if (stringOperand) {
+        // Opbox can add a decimal string numerically in either operand position.
+        return {
+          type: couldBeDecimalString(stringOperand, runtime)
+            ? ['number', 'string']
+            : 'string',
+        };
+      }
+    }
+
     if (operandTypes.some(({ types }) => types.length === 0)) {
       return ANY_VALUE_SCHEMA;
     }
-    if (operandTypes.some(({ hasUnknown }) => hasUnknown)) {
-      const [leftTypes, rightTypes] = operandTypes;
-      const leftIsString =
-        !leftTypes.hasUnknown &&
-        leftTypes.types.every((type) => type === 'string');
-      const rightIsString =
-        !rightTypes.hasUnknown &&
-        rightTypes.types.every((type) => type === 'string');
-      // Opbox can convert the string on the right when the left value is numeric.
-      const alwaysConcatenates =
-        leftIsString || (rightIsString && !couldBeDecimalString(right, runtime));
-      return { type: alwaysConcatenates ? 'string' : ['number', 'string'] };
+    if (hasUnknown) {
+      return { type: ['number', 'string'] };
     }
     if (operandTypes.every(({ types }) => types.includes('string'))) {
       return { type: 'string' };
@@ -2376,15 +2387,41 @@ function arithmeticResultSchema(
 }
 
 const DECIMAL_STRING = new RegExp(
-  '^[+-]?(?:\\p{Nd}+(?:\\.\\p{Nd}*)?|\\.\\p{Nd}+)(?:[eE][+-]?\\p{Nd}+)?$',
+  '^[+-]?(?:\\p{Nd}+(?:\\.(\\p{Nd}*))?|\\.(\\p{Nd}+))(?:[eE]([+-]?\\p{Nd}+))?$',
   'u'
 );
+const DECIMAL_DIGIT = new RegExp('\\p{Nd}', 'u');
+const DECIMAL_SCALE_LIMIT = 2 ** 31;
+
+function isConvertibleDecimalString(value: unknown): boolean {
+  if (typeof value !== 'string') {
+    return false;
+  }
+  const decimal = DECIMAL_STRING.exec(value);
+  // BigDecimal reads UTF-16 code units and rejects supplementary digits.
+  if (!decimal || /[\uD800-\uDFFF]/.test(value)) {
+    return false;
+  }
+  const [, fractionAfterInteger, fractionOnly, exponentText = '0'] = decimal;
+  const fractionLength = (fractionAfterInteger ?? fractionOnly ?? '').length;
+  // Each run of Unicode decimal digits is made up of consecutive sets of ten.
+  const exponent = Number(
+    exponentText.replace(/[^0-9+-]/g, (digit) => {
+      const code = digit.charCodeAt(0);
+      let start = code;
+      while (DECIMAL_DIGIT.test(String.fromCharCode(start - 1))) {
+        start--;
+      }
+      return String((code - start) % 10);
+    })
+  );
+  const scale = fractionLength - exponent;
+  return scale >= -DECIMAL_SCALE_LIMIT && scale < DECIMAL_SCALE_LIMIT;
+}
 
 function couldBeDecimalString(value: Value, runtime: OpelRuntime): boolean {
-  const isDecimal = (literal: unknown) =>
-    typeof literal === 'string' && DECIMAL_STRING.test(literal);
   if (value.literal !== undefined) {
-    return isDecimal(value.literal);
+    return isConvertibleDecimalString(value.literal);
   }
   return resolveSchemaVariants(
     value.schema,
@@ -2396,9 +2433,12 @@ function couldBeDecimalString(value: Value, runtime: OpelRuntime): boolean {
       return schema === true;
     }
     if (constraints.const !== undefined) {
-      return isDecimal(constraints.const);
+      return isConvertibleDecimalString(constraints.const);
     }
-    return !Array.isArray(constraints.enum) || constraints.enum.some(isDecimal);
+    return (
+      !Array.isArray(constraints.enum) ||
+      constraints.enum.some(isConvertibleDecimalString)
+    );
   });
 }
 

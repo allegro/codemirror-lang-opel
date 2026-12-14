@@ -92,7 +92,7 @@ describe('unconstrained inference alternatives', () => {
 
   it.each([
     "pick(selector) + '!'",
-    "'2' + pick(selector)",
+    "'!' + pick(selector)",
     'pick(selector) + suffix',
   ])(
     'allows string concatenation with an unknown result: %s',

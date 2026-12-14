@@ -161,9 +161,9 @@ function schemaRootForValue(value: Value): OpelSchema {
   return value.root ?? value.schema;
 }
 
-// An unconstrained alternative makes the type of the whole value unknown.
-function knownValueTypes(value: Value, runtime: OpelRuntime): string[] {
+function valueTypeAlternatives(value: Value, runtime: OpelRuntime) {
   const types = value.mayReadNull ? ['null'] : [];
+  let hasUnknown = false;
   const variants = resolveSchemaVariants(
     value.schema,
     schemaRootForValue(value),
@@ -174,12 +174,10 @@ function knownValueTypes(value: Value, runtime: OpelRuntime): string[] {
       continue;
     }
     const variantTypes = getSchemaTypes(variant.schema, variant.root, runtime);
-    if (variantTypes.length === 0) {
-      return [];
-    }
+    hasUnknown ||= variantTypes.length === 0;
     types.push(...variantTypes);
   }
-  return types;
+  return { types, hasUnknown };
 }
 
 function valueHasOnlyTypes(
@@ -187,8 +185,12 @@ function valueHasOnlyTypes(
   runtime: OpelRuntime,
   allowedTypes: readonly string[]
 ): boolean {
-  const types = knownValueTypes(value, runtime);
-  return types.length > 0 && types.every((type) => allowedTypes.includes(type));
+  const { types, hasUnknown } = valueTypeAlternatives(value, runtime);
+  return (
+    !hasUnknown &&
+    types.length > 0 &&
+    types.every((type) => allowedTypes.includes(type))
+  );
 }
 
 function narrowingSchema(value: Value): NarrowedSchema {
@@ -521,13 +523,15 @@ function analyzeUnary(
     };
   }
   let schema: OpelSchema = true;
-  const types = knownValueTypes(operand, ctx.runtime);
+  const { types, hasUnknown } = valueTypeAlternatives(operand, ctx.runtime);
   if (
-    types.length > 0 &&
-    types.every((type) => type === 'integer' || type === 'number')
+    hasUnknown ||
+    (types.length > 0 &&
+      types.every((type) => type === 'integer' || type === 'number'))
   ) {
+    const isInteger = !hasUnknown && types.every((type) => type === 'integer');
     schema = {
-      type: types.every((type) => type === 'integer') ? 'integer' : 'number',
+      type: isInteger ? 'integer' : 'number',
     };
   }
   return { schema, error: operand.error };
@@ -2152,19 +2156,36 @@ function analyzeOperators(
     }
     if (hasAddition || hasSubtraction || hasMultiplication) {
       const operandTypes = values.map((value) =>
-        knownValueTypes(value, ctx.runtime)
+        valueTypeAlternatives(value, ctx.runtime)
       );
       if (hasAddition) {
-        if (operandTypes.some((types) => types.length === 0)) {
-          // A host's implicit conversions can make mixed addition concatenate.
+        if (operandTypes.some(({ types }) => types.length === 0)) {
           return { schema: true };
         }
-        if (operandTypes.every((types) => types.includes('string'))) {
+        if (operandTypes.some(({ hasUnknown }) => hasUnknown)) {
+          const hasStringOperand = operandTypes.some(
+            ({ types, hasUnknown }) =>
+              !hasUnknown && types.every((type) => type === 'string')
+          );
+          // A host's implicit conversions can make mixed addition concatenate.
+          return {
+            schema: {
+              type:
+                hasStringOperand && !hasSubtraction
+                  ? 'string'
+                  : ['number', 'string'],
+            },
+          };
+        }
+        if (operandTypes.every(({ types }) => types.includes('string'))) {
           return { schema: { type: 'string' } };
         }
       }
       const allOperandsAreIntegers = operandTypes.every(
-        (types) => types.length > 0 && types.every((type) => type === 'integer')
+        ({ types, hasUnknown }) =>
+          !hasUnknown &&
+          types.length > 0 &&
+          types.every((type) => type === 'integer')
       );
       return { schema: { type: allOperandsAreIntegers ? 'integer' : 'number' } };
     }

@@ -1253,8 +1253,8 @@ describe('runtime-aware semantics', () => {
     );
   });
 
-  it.each(['possibleNumber - 1', '-possibleNumber - 1'])(
-    'does not preserve integer subtraction with an unconstrained alternative in %s',
+  it.each(['possibleNumber - 1', '-possibleNumber', '-possibleNumber - 1'])(
+    'does not preserve integer type with an unconstrained alternative in %s',
     (expression) => {
       const diagnostics = lint(
         `substr('sample', ${expression})`,
@@ -1268,14 +1268,19 @@ describe('runtime-aware semantics', () => {
     }
   );
 
-  it('keeps addition unknown when an operand has an unconstrained alternative', () => {
-    const diagnostics = lint(
-      'substr(possibleNumber + 1, 0)',
-      possibleNumberSubstrOptions
-    );
-
-    expect(diagnostics).toEqual([]);
-  });
+  it.each([
+    ['substr(possibleNumber + 1, 0)', 'string'],
+    ["substr('sample', possibleNumber + 1)", 'integer'],
+  ])(
+    'keeps both numeric and string results possible in %s',
+    (expression, parameterType) => {
+      expect(lint(expression, possibleNumberSubstrOptions)).toEqual([
+        expect.objectContaining({
+          message: `Type mismatch: argument of type 'number | string' is not assignable to parameter of type '${parameterType}'.`,
+        }),
+      ]);
+    }
+  );
 
   it('reports arithmetic applied to booleans on either side', () => {
     for (const expression of ['true + false', 'true + 1', '1 + false']) {

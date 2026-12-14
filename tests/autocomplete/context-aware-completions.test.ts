@@ -411,6 +411,40 @@ describe('runtime function completions', () => {
     );
   });
 
+  it.each([
+    ['optionalNote', 'null | string'],
+    ['requiredNote', 'string'],
+    ['optionalDetails', 'null | { title: string }'],
+  ])('shows the type of %s in a lambda return', async (field, detail) => {
+    const extensions = opel({
+      runtime: {
+        globals: {
+          record: {
+            properties: {
+              optionalNote: { $ref: '#/$defs/Note' },
+              requiredNote: { $ref: '#/$defs/Note' },
+              optionalDetails: {
+                type: 'object',
+                nullable: true,
+                properties: { title: { type: 'string' } },
+                required: ['title'],
+              },
+            },
+            $defs: { Note: { type: 'string' } },
+            required: ['requiredNote'],
+          },
+        },
+      },
+    });
+    const result = await complete(
+      `val get = x -> record.${field}; ge│`,
+      extensions
+    );
+    expect(result?.options.find(({ label }) => label === 'get')?.info).toBe(
+      `get(x: unknown): ${detail}`
+    );
+  });
+
   it('shows globals’ resolved types, closest descriptions and inherited deprecation', async () => {
     const options = (await complete('│', support))?.options;
     expect(options?.find(({ label }) => label === 'direct')).toMatchObject({

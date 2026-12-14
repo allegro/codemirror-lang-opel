@@ -2428,25 +2428,31 @@ export function completionSchemaDescription(
 ): string {
   const root =
     (returnSignature && LAMBDA_RETURN_ROOTS.get(returnSignature)) ?? schema;
+  const mayReadNull =
+    returnSignature !== undefined &&
+    LAMBDA_RETURN_MAY_READ_NULL.has(returnSignature);
   const name = schemaDisplayName(schema, runtime);
   if (name === undefined) {
-    return schemaDescription(schema, root, runtime, new Set(), {
+    const description = schemaDescription(schema, root, runtime, new Set(), {
       remaining: 128,
     });
+    if (!mayReadNull || description === 'unknown') {
+      return description;
+    }
+    if (description === 'never') {
+      return 'null';
+    }
+    const alreadyNullable = withIsolatedSchemaRoots(() =>
+      schemaAllowsType(schema, 'null', root, runtime)
+    );
+    return alreadyNullable ? description : `null | ${description}`;
   }
   if (!returnSignature) {
     return name;
   }
 
   const type = withIsolatedSchemaRoots(() =>
-    completionBaseType(
-      {
-        schema,
-        root,
-        mayReadNull: LAMBDA_RETURN_MAY_READ_NULL.has(returnSignature),
-      },
-      runtime
-    )
+    completionBaseType({ schema, root, mayReadNull }, runtime)
   );
   return `${name} (${type})`;
 }
@@ -2577,7 +2583,10 @@ function schemaDescription(
     object.additionalProperties !== undefined ||
     object.patternProperties
   ) {
-    return `{ ${propertyText || '[key: string]: unknown'} }`;
+    const description = `{ ${propertyText || '[key: string]: unknown'} }`;
+    return displayBudget && typeNames.includes('null')
+      ? `null | ${description}`
+      : description;
   }
   return 'unknown';
 }

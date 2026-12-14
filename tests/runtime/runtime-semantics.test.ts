@@ -63,6 +63,15 @@ const integerSubstrOptions = {
   },
 } as const;
 
+const possibleNumberSubstrOptions = {
+  runtime: {
+    ...integerSubstrOptions.runtime,
+    globals: {
+      possibleNumber: { anyOf: [{ type: 'integer' }, {}] },
+    },
+  },
+} as const;
+
 describe('runtime-aware semantics', () => {
   it('reports unknown symbols and functions with or without runtime metadata', () => {
     expect(
@@ -1244,23 +1253,28 @@ describe('runtime-aware semantics', () => {
     );
   });
 
-  it('does not preserve integer arithmetic for an unconstrained schema alternative', () => {
+  it.each(['possibleNumber - 1', '-possibleNumber - 1'])(
+    'does not preserve integer subtraction with an unconstrained alternative in %s',
+    (expression) => {
+      const diagnostics = lint(
+        `substr('sample', ${expression})`,
+        possibleNumberSubstrOptions
+      );
+
+      expect(diagnostics).toHaveLength(1);
+      expect(diagnostics[0].message).toContain(
+        'not assignable to parameter of type \'integer\''
+      );
+    }
+  );
+
+  it('keeps addition unknown when an operand has an unconstrained alternative', () => {
     const diagnostics = lint(
-      "val text = 'sample'; substr(text, possibleNumber - 1)",
-      {
-        runtime: {
-          ...integerSubstrOptions.runtime,
-          globals: {
-            possibleNumber: { anyOf: [{ type: 'integer' }, {}] },
-          },
-        },
-      }
+      'substr(possibleNumber + 1, 0)',
+      possibleNumberSubstrOptions
     );
 
-    expect(diagnostics).toHaveLength(1);
-    expect(diagnostics[0].message).toContain(
-      'not assignable to parameter of type \'integer\''
-    );
+    expect(diagnostics).toEqual([]);
   });
 
   it('reports arithmetic applied to booleans on either side', () => {

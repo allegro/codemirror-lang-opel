@@ -161,29 +161,34 @@ function schemaRootForValue(value: Value): OpelSchema {
   return value.root ?? value.schema;
 }
 
-// A definite type requires evidence from every possible alternative.
+// An unconstrained alternative makes the type of the whole value unknown.
+function knownValueTypes(value: Value, runtime: OpelRuntime): string[] {
+  const types = value.mayReadNull ? ['null'] : [];
+  const variants = resolveSchemaVariants(
+    value.schema,
+    schemaRootForValue(value),
+    runtime
+  );
+  for (const variant of variants) {
+    if (variant.schema === false) {
+      continue;
+    }
+    const variantTypes = getSchemaTypes(variant.schema, variant.root, runtime);
+    if (variantTypes.length === 0) {
+      return [];
+    }
+    types.push(...variantTypes);
+  }
+  return types;
+}
+
 function valueHasOnlyTypes(
   value: Value,
   runtime: OpelRuntime,
   allowedTypes: readonly string[]
 ): boolean {
-  if (value.mayReadNull && !allowedTypes.includes('null')) {
-    return false;
-  }
-  const possible = resolveSchemaVariants(
-    value.schema,
-    schemaRootForValue(value),
-    runtime
-  ).filter((variant) => variant.schema !== false);
-  return (
-    (!!value.mayReadNull || possible.length > 0) &&
-    possible.every((variant) => {
-      const types = getSchemaTypes(variant.schema, variant.root, runtime);
-      return (
-        types.length > 0 && types.every((type) => allowedTypes.includes(type))
-      );
-    })
-  );
+  const types = knownValueTypes(value, runtime);
+  return types.length > 0 && types.every((type) => allowedTypes.includes(type));
 }
 
 function narrowingSchema(value: Value): NarrowedSchema {
@@ -516,11 +521,7 @@ function analyzeUnary(
     };
   }
   let schema: OpelSchema = true;
-  const types = getSchemaTypes(
-    operand.schema,
-    schemaRootForValue(operand),
-    ctx.runtime
-  );
+  const types = knownValueTypes(operand, ctx.runtime);
   if (
     types.length > 0 &&
     types.every((type) => type === 'integer' || type === 'number')
@@ -2141,39 +2142,31 @@ function analyzeOperators(
         };
       }
     }
-    if (
-      isAdditionSubtraction ||
-      isMultiplicationDivision
-    ) {
+    if (isAdditionSubtraction || isMultiplicationDivision) {
       if (validateArithmeticOperands(node, values, ctx)) {
         return { schema: ANY_VALUE_SCHEMA, error: true };
       }
     }
-    if (hasAddition) {
-      const operandTypes = values.map((value) =>
-        getSchemaTypes(value.schema, schemaRootForValue(value), ctx.runtime)
-      );
-      if (operandTypes.some((types) => types.length === 0)) {
-        // A host's implicit conversions can make mixed addition concatenate.
-        return { schema: true };
-      }
-      if (operandTypes.every((types) => types.includes('string'))) {
-        return { schema: { type: 'string' } };
-      }
-    }
-    if (
-      (hasAddition || hasSubtraction || (hasMultiplication && !hasDivision)) &&
-      allOperandsAreIntegers(values, ctx.runtime)
-    ) {
-      return { schema: { type: 'integer' } };
-    }
-    if (
-      hasAddition ||
-      hasSubtraction ||
-      hasMultiplication ||
-      hasDivision
-    ) {
+    if (hasDivision) {
       return { schema: { type: 'number' } };
+    }
+    if (hasAddition || hasSubtraction || hasMultiplication) {
+      const operandTypes = values.map((value) =>
+        knownValueTypes(value, ctx.runtime)
+      );
+      if (hasAddition) {
+        if (operandTypes.some((types) => types.length === 0)) {
+          // A host's implicit conversions can make mixed addition concatenate.
+          return { schema: true };
+        }
+        if (operandTypes.every((types) => types.includes('string'))) {
+          return { schema: { type: 'string' } };
+        }
+      }
+      const allOperandsAreIntegers = operandTypes.every(
+        (types) => types.length > 0 && types.every((type) => type === 'integer')
+      );
+      return { schema: { type: allOperandsAreIntegers ? 'integer' : 'number' } };
     }
     return values[values.length - 1];
   }
@@ -2287,23 +2280,6 @@ function evaluateLogicalCondition(
         : combineOr(condition, child, ctx);
   }
   return condition;
-}
-
-function allOperandsAreIntegers(values: Value[], runtime: OpelRuntime): boolean {
-  return values.every((value) => {
-    const variants = resolveSchemaVariants(
-      value.schema,
-      schemaRootForValue(value),
-      runtime
-    );
-    return (
-      variants.length > 0 &&
-      variants.every((variant) => {
-        const types = getSchemaTypes(variant.schema, variant.root, runtime);
-        return types.length > 0 && types.every((type) => type === 'integer');
-      })
-    );
-  });
 }
 
 // Every pair of known union alternatives must accept the operator; unknown types stay permissive.

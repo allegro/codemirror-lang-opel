@@ -1268,6 +1268,36 @@ describe('runtime-aware semantics', () => {
     }
   );
 
+  it('accepts a chain ending in subtraction for a number parameter', () => {
+    expect(
+      lint('numeric(possibleNumber + 1 - 1)', {
+        runtime: {
+          globals: possibleNumberSubstrOptions.runtime.globals,
+          functions: {
+            numeric: {
+              signatures: [
+                { parameters: [{ schema: { type: 'number' } }], returns: true },
+              ],
+            },
+          },
+        },
+      })
+    ).toEqual([]);
+  });
+
+  it('rejects a potentially fractional chain ending in subtraction for an integer parameter', () => {
+    expect(
+      lint(
+        "substr('sample', possibleNumber + 1 - 1)",
+        possibleNumberSubstrOptions
+      )
+    ).toEqual([
+      expect.objectContaining({
+        message: "Type mismatch: argument of type 'number' is not assignable to parameter of type 'integer'.",
+      }),
+    ]);
+  });
+
   it.each([
     ['substr(possibleNumber + 1, 0)', 'string'],
     ["substr('sample', possibleNumber + 1)", 'integer'],

@@ -2102,10 +2102,12 @@ function analyzeOperators(
     const values = parts.map((part) => analyzeExpression(part, env, ctx));
     const isAdditionSubtraction =
       node.name === NODE.AdditionSubtractionExpression;
-    const hasAddition =
-      isAdditionSubtraction && node.getChildren(NODE.Plus).length > 0;
-    const hasSubtraction =
-      isAdditionSubtraction && node.getChildren(NODE.Minus).length > 0;
+    const lastAddition = isAdditionSubtraction
+      ? node.getChildren(NODE.Plus).pop()
+      : undefined;
+    const lastSubtraction = isAdditionSubtraction
+      ? node.getChildren(NODE.Minus).pop()
+      : undefined;
     const isMultiplicationDivision =
       node.name === NODE.MultiplicationDivisionExpression;
     const hasMultiplication =
@@ -2154,11 +2156,14 @@ function analyzeOperators(
     if (hasDivision) {
       return { schema: { type: 'number' } };
     }
-    if (hasAddition || hasSubtraction || hasMultiplication) {
+    if (lastAddition || lastSubtraction || hasMultiplication) {
       const operandTypes = values.map((value) =>
         valueTypeAlternatives(value, ctx.runtime)
       );
-      if (hasAddition) {
+      const endsWithAddition =
+        lastAddition !== undefined &&
+        (!lastSubtraction || lastAddition.from > lastSubtraction.from);
+      if (endsWithAddition) {
         if (operandTypes.some(({ types }) => types.length === 0)) {
           return { schema: true };
         }
@@ -2171,7 +2176,7 @@ function analyzeOperators(
           return {
             schema: {
               type:
-                hasStringOperand && !hasSubtraction
+                hasStringOperand && !lastSubtraction
                   ? 'string'
                   : ['number', 'string'],
             },

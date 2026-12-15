@@ -7,6 +7,51 @@ import type {
 import { lint } from '../support/test-utils';
 
 describe('runtime inference regressions', () => {
+  describe('numeric types in literal collections', () => {
+    const map: OpelSchema = {
+      type: 'object',
+      properties: { name: { type: 'string' }, offset: { type: 'integer' } },
+      required: ['name', 'offset'],
+    };
+    const takes = (schema: OpelSchema) => ({
+      signatures: [{ parameters: [{ schema }], returns: true }],
+    });
+    const runtime: OpelRuntime = {
+      functions: {
+        takeList: takes({ type: 'array', items: { type: ['string', 'integer'] } }),
+        takeMap: takes(map),
+        takeMapList: takes({ type: 'array', items: map }),
+        takeExactList: takes({ const: ['ab', 1] }),
+        takeMapChoice: takes({ enum: [{ name: 'ab', offset: 1 }] }),
+      },
+    };
+
+    it.each([
+      "takeList(['a' + 'b', 1.00000000000000001])",
+      "takeList(['ab', -1.00000000000000001])",
+      "takeMap({'name': 'a' + 'b', 'offset': 1.00000000000000001})",
+      "takeMapList([{'name': 'a' + 'b', 'offset': -1.00000000000000001}])",
+      "takeExactList(['a' + 'b', 1.00000000000000001])",
+      "takeMapChoice({'name': 'a' + 'b', 'offset': 1.00000000000000001})",
+    ])('rejects a fractional value for an integer member in %s', (source) => {
+      expect(lint(source, { runtime })).toEqual([
+        expect.objectContaining({
+          severity: 'error',
+          message: expect.stringContaining('Type mismatch:'),
+        }),
+      ]);
+    });
+
+    it.each([
+      "takeList(['a' + 'b', 1.00000000000000000])",
+      "takeMap({'name': 'a' + 'b', 'offset': -1})",
+      "takeExactList(['a' + 'b', 1.00000000000000000])",
+      "takeMapChoice({'name': 'a' + 'b', 'offset': 1})",
+    ])('accepts an integer value in %s', (source) => {
+      expect(lint(source, { runtime })).toEqual([]);
+    });
+  });
+
   it.each([
     ['!false', true, false],
     ['!true', false, true],

@@ -524,12 +524,15 @@ function analyzeUnary(
   }
   let schema: OpelSchema = true;
   const { types, hasUnknown } = valueTypeAlternatives(operand, ctx.runtime);
-  // A numeric alternative is enough for negation to produce a number.
+  // Negation treats null as zero.
   if (
     hasUnknown ||
-    types.some((type) => type === 'integer' || type === 'number')
+    types.some(
+      (type) => type === 'integer' || type === 'number' || type === 'null'
+    )
   ) {
-    const isInteger = !hasUnknown && types.every((type) => type === 'integer');
+    const isInteger =
+      !hasUnknown && types.every((type) => type === 'integer' || type === 'null');
     schema = {
       type: isInteger ? 'integer' : 'number',
     };
@@ -1845,12 +1848,13 @@ function analyzeList(
   if (nullableIndices.size > 0) {
     NULLABLE_LIST_INDICES.set(schema, nullableIndices);
   }
-  return {
-    schema,
-    literal: values.every((value) => value.literal !== undefined)
-      ? values.map((value) => value.literal)
-      : undefined,
-  };
+  return values.every((value) => value.literal !== undefined)
+    ? {
+        schema,
+        literal: values.map((value) => value.literal),
+        literalItems: values,
+      }
+    : { schema };
 }
 
 type MapKeyNames = {
@@ -2059,6 +2063,7 @@ function analyzeMap(
       root: schemaRootForValue(value),
     }));
   const literal: Record<string, unknown> = Object.create(null);
+  const literalProperties = new Map<string, SchemaValue>();
   let hasLiteral = true;
   for (const entry of remaining) {
     const name = entry.guaranteedName;
@@ -2066,6 +2071,7 @@ function analyzeMap(
       hasLiteral = false;
     } else {
       literal[name] = entry.value.literal;
+      literalProperties.set(name, entry.value);
     }
   }
   return {
@@ -2075,7 +2081,7 @@ function analyzeMap(
       additionalEntries,
       nullableProperties
     ),
-    literal: hasLiteral ? literal : undefined,
+    ...(hasLiteral ? { literal, literalProperties } : {}),
   };
 }
 

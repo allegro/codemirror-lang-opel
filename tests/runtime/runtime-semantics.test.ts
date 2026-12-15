@@ -1298,6 +1298,31 @@ describe('runtime-aware semantics', () => {
     ).toEqual([]);
   });
 
+  it.each(['-idx', '-settings.start', '-null'])(
+    'infers integer when negating an integer or null in %s',
+    (expression) => {
+      const options = {
+        runtime: {
+          ...integerSubstrOptions.runtime,
+          globals: {
+            idx: { type: 'integer', nullable: true },
+            settings: {
+              type: 'object',
+              properties: { start: { type: 'integer' } },
+            },
+          },
+        },
+      } as const;
+      expect(lint(`substr('sample', ${expression})`, options)).toEqual([]);
+      expect(lint(`substr(${expression}, 0)`, options)).toEqual([
+        expect.objectContaining({
+          message:
+            "Type mismatch: argument of type 'integer' is not assignable to parameter of type 'string'.",
+        }),
+      ]);
+    }
+  );
+
   it.each([
     ['numeric(possibleNumber + 1 - 1)', 'number | string'],
     ['numeric((possibleNumber + 1) - 1)', 'number | string'],

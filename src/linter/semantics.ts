@@ -524,10 +524,10 @@ function analyzeUnary(
   }
   let schema: OpelSchema = true;
   const { types, hasUnknown } = valueTypeAlternatives(operand, ctx.runtime);
+  // A numeric alternative is enough for negation to produce a number.
   if (
     hasUnknown ||
-    (types.length > 0 &&
-      types.every((type) => type === 'integer' || type === 'number'))
+    types.some((type) => type === 'integer' || type === 'number')
   ) {
     const isInteger = !hasUnknown && types.every((type) => type === 'integer');
     schema = {

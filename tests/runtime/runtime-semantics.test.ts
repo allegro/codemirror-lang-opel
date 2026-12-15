@@ -1271,6 +1271,33 @@ describe('runtime-aware semantics', () => {
     }
   );
 
+  it('rejects a negated number or string for an integer parameter', () => {
+    expect(
+      lint("substr('sample', -(x + 1))", {
+        runtime: {
+          ...integerSubstrOptions.runtime,
+          globals: { x: { anyOf: [{ type: 'integer' }, {}] } },
+        },
+      })
+    ).toEqual([
+      expect.objectContaining({
+        message:
+          "Type mismatch: argument of type 'number' is not assignable to parameter of type 'integer'.",
+      }),
+    ]);
+  });
+
+  it('preserves the integer type when negating a known integer result', () => {
+    expect(
+      lint("substr('sample', -(x + 1))", {
+        runtime: {
+          ...integerSubstrOptions.runtime,
+          globals: { x: { type: 'integer' } },
+        },
+      })
+    ).toEqual([]);
+  });
+
   it.each([
     ['numeric(possibleNumber + 1 - 1)', 'number | string'],
     ['numeric((possibleNumber + 1) - 1)', 'number | string'],

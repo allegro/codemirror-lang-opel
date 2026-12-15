@@ -1324,6 +1324,7 @@ describe('runtime-aware semantics', () => {
   it.each([
     "y + '2'",
     "'2' + y",
+    "y + ('1' + '2')",
     'y + numericText',
     'y + text',
     "y + '1E2147483648'",
@@ -1355,6 +1356,20 @@ describe('runtime-aware semantics', () => {
             "Type mismatch: argument of type 'number | string' is not assignable to parameter of type 'number'.",
         }),
       ]);
+    }
+  );
+
+  it.each(["y + 'p2'", "y + ('p' + '2')"])(
+    'infers a string for the nondecimal concatenation %s',
+    (expression) => {
+      expect(
+        lint(`substr(${expression}, 0)`, {
+          runtime: {
+            ...integerSubstrOptions.runtime,
+            globals: { y: { anyOf: [{ type: 'string' }, true] } },
+          },
+        })
+      ).toEqual([]);
     }
   );
 

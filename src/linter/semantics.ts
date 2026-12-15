@@ -2281,9 +2281,25 @@ function analyzeArithmetic(
     ) {
       return { schema: ANY_VALUE_SCHEMA, error: true };
     }
-    result = {
-      schema: arithmeticResultSchema(operator.name, result, right, ctx.runtime),
-    };
+    if (
+      operator.name === NODE.Plus &&
+      typeof result.literal === 'string' &&
+      typeof right.literal === 'string'
+    ) {
+      result = {
+        schema: { type: 'string' },
+        literal: result.literal + right.literal,
+      };
+    } else {
+      result = {
+        schema: arithmeticResultSchema(
+          operator.name,
+          result,
+          right,
+          ctx.runtime
+        ),
+      };
+    }
   }
 
   return result;

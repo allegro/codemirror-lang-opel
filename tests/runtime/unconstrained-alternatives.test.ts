@@ -1,68 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { OpelRuntime, OpelSchema } from '../../src/types';
+import { geometryRuntime } from '../support/geometry-runtime';
 import { lint } from '../support/test-utils';
-
-const geometryRuntime: OpelRuntime = {
-  globals: {
-    selector: true,
-    items: {
-      oneOf: [{ type: 'array', items: { type: 'integer' } }, { type: 'array' }],
-    },
-  },
-  functions: {
-    sketch: {
-      signatures: [
-        {
-          parameters: [
-            { name: 'preset', schema: { type: 'integer', enum: [1, 2] } },
-          ],
-          returns: { $ref: 'Shape' },
-        },
-        {
-          parameters: [{ name: 'description', schema: { type: 'string' } }],
-          returns: true,
-        },
-      ],
-    },
-    acceptInteger: {
-      signatures: [
-        { parameters: [{ schema: { type: 'integer' } }], returns: true },
-      ],
-    },
-    acceptString: {
-      signatures: [
-        { parameters: [{ schema: { type: 'string' } }], returns: true },
-      ],
-    },
-  },
-  schemas: {
-    Shape: {
-      oneOf: [
-        {
-          type: 'object',
-          properties: {
-            id: { type: 'string' },
-            kind: { type: 'string', const: 'circle' },
-            radius: { type: 'number' },
-          },
-          required: ['id', 'kind', 'radius'],
-          additionalProperties: false,
-        },
-        {
-          type: 'object',
-          properties: {
-            id: { type: 'string' },
-            kind: { type: 'string', const: 'square' },
-            side: { type: 'number' },
-          },
-          required: ['id', 'kind', 'side'],
-          additionalProperties: false,
-        },
-        { type: 'null' },
-      ],
-    },
-  },
-};
 
 function localReferenceRuntime(reverse: boolean): OpelRuntime {
   const withFirst: OpelSchema = {
@@ -92,19 +31,10 @@ function localReferenceRuntime(reverse: boolean): OpelRuntime {
     { parameters: [{ schema: { type: 'string' } }], returns: withSecond },
   ];
   return {
-    globals: { selector: true },
+    ...geometryRuntime,
     functions: {
+      ...geometryRuntime.functions,
       choose: { signatures: reverse ? signatures.reverse() : signatures },
-      acceptString: {
-        signatures: [
-          { parameters: [{ schema: { type: 'string' } }], returns: true },
-        ],
-      },
-      acceptInteger: {
-        signatures: [
-          { parameters: [{ schema: { type: 'integer' } }], returns: true },
-        ],
-      },
       consume: {
         signatures: [
           {
@@ -165,7 +95,6 @@ describe('unconstrained inference alternatives', () => {
     (expression) => {
       const runtime: OpelRuntime = {
         ...geometryRuntime,
-        globals: { selector: true },
         functions: {
           ...geometryRuntime.functions,
           pick: {
@@ -333,13 +262,10 @@ describe('unconstrained inference alternatives', () => {
       },
     };
     const runtime: OpelRuntime = {
+      ...geometryRuntime,
       functions: {
+        ...geometryRuntime.functions,
         make: { signatures: [{ parameters: [], returns: returnSchema }] },
-        acceptInteger: {
-          signatures: [
-            { parameters: [{ schema: { type: 'integer' } }], returns: true },
-          ],
-        },
       },
     };
 
@@ -360,17 +286,12 @@ describe('unconstrained inference alternatives', () => {
 
   it('ignores an impossible method result when checking a conditional', () => {
     const runtime: OpelRuntime = {
+      ...geometryRuntime,
       globals: {
+        ...geometryRuntime.globals,
         selector: { type: 'boolean' },
         // An arbitrary global name whose false schema admits no values.
         neverValue: false,
-      },
-      functions: {
-        acceptInteger: {
-          signatures: [
-            { parameters: [{ schema: { type: 'integer' } }], returns: true },
-          ],
-        },
       },
     };
 

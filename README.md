@@ -26,7 +26,7 @@ import { EditorView } from '@codemirror/view';
 import { opelExtensions } from '@allegro/codemirror-lang-opel';
 
 const state = EditorState.create({
-  doc: 'if (true) { val x = 1 }',
+  doc: 'val context = ctx; context',
   extensions: opelExtensions({
     enableLinter: true,
     includeLintGutter: true,
@@ -48,7 +48,7 @@ Available options:
 - `enableLinter` (default: `true`)
 - `includeLintGutter` (default: `true`)
 - `warnOnLambdaDefinitions` (default: `true`) — emits a linter warning for each lambda definition.
-- `runtime` (default: absent) — validated runtime globals, functions, methods, and schemas used by linting.
+- `runtime` (default: absent) — validated runtime metadata used by linting and autocomplete.
 
 `runtimeGlobals` was removed. Migrate each name to `runtime.globals`, for example `{ runtime: { globals: { ctx: true } } }`.
 
@@ -63,6 +63,7 @@ import type { OpelRuntime } from '@allegro/codemirror-lang-opel';
 const runtime = {
   functions: {
     readSetting: {
+      description: 'Reads the named setting, with an optional fallback.',
       signatures: [
         {
           parameters: [
@@ -113,6 +114,8 @@ const extensions = opelExtensions({
 });
 ```
 
+Use `[opel({ runtime })]` with `opel` imported from the package to offer runtime autocompletion in an editor with lint disabled.
+
 The named receiver above makes these expressions type-check:
 
 ```text
@@ -127,7 +130,7 @@ For union receivers, the linter checks method availability and arguments separat
 
 Calls on resolved values with unknown callability remain permissive; known non-callable values produce errors. Precise signatures are not inferred for functions returned by lambdas or selected by conditionals. Unary `-` on numeric literals and `!` on boolean literals retain their calculated results; other arithmetic uses type inference without constant folding.
 
-Non-array `enum` values and invalid callable definitions nested in schemas are configuration errors. They are reported through `onRuntimeIssues` during setup and disable the entire runtime snapshot.
+Declare global functions in `runtime.functions`. Callable global schemas, including those reached through a reference, are configuration errors. Non-array `enum` values and invalid callable definitions nested in schemas also cause configuration errors. These errors are reported through `onRuntimeIssues` during setup and disable the entire runtime snapshot.
 
 Schema validation allows recursive `$ref` properties but rejects paths deeper than 128 schema objects. Compatibility comparisons beyond 128 distinct recursive pairs are treated as unknown.
 

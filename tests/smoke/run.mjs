@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, renameSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
@@ -50,7 +50,9 @@ try {
     { cwd: tmpdir, stdio: 'ignore' }
   );
 
-  execFileSync('node', [verifyScript], { cwd: tmpdir, stdio: 'ignore' });
+  const consumerScript = path.join(tmpdir, 'verify-package.mjs');
+  copyFileSync(verifyScript, consumerScript);
+  execFileSync('node', [consumerScript], { cwd: tmpdir, stdio: 'inherit' });
 } finally {
   rmSync(tmpdir, { recursive: true, force: true });
 }

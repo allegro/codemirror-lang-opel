@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { OpelRuntimeIssue, OpelSchema } from '../../src';
 import { lint } from '../support/test-utils';
 
 describe('runtime configuration', () => {
@@ -33,6 +34,46 @@ describe('runtime configuration', () => {
         diagnostic.message.includes('duplicate-symbol')
       )
     ).toBe(false);
+  });
+
+  const callableSchema = {
+    callable: { signatures: [{ parameters: [], returns: true }] },
+  } satisfies OpelSchema;
+
+  it.each<{ name: string; schema: OpelSchema; path: string }>([
+    { name: 'direct', schema: callableSchema, path: '' },
+    { name: 'named reference', schema: { $ref: 'Alias' }, path: '/$ref/$ref' },
+    {
+      name: 'local reference',
+      schema: { $ref: '#/$defs/Callback', $defs: { Callback: callableSchema } },
+      path: '/$ref',
+    },
+    ...(['anyOf', 'oneOf', 'allOf'] as const).map((keyword) => ({
+      name: keyword,
+      schema: { [keyword]: [callableSchema] },
+      path: `/${keyword}/0`,
+    })),
+  ])('rejects a callable global schema ($name)', ({ schema, path }) => {
+    const issues: OpelRuntimeIssue[] = [];
+    const diagnostics = lint('available', {
+      runtime: {
+        globals: { callback: schema, available: { type: 'string' } },
+        schemas: { Alias: { $ref: 'Callback' }, Callback: callableSchema },
+      },
+      onRuntimeIssues: (next) => issues.push(...next),
+    });
+
+    expect(issues).toEqual([
+      expect.objectContaining({
+        code: 'invalid-runtime-entry',
+        path: `/globals/callback${path}/callable`,
+        severity: 'error',
+        message: expect.stringContaining('runtime.functions'),
+      }),
+    ]);
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ message: 'Unknown symbol "available".' })
+    );
   });
 
   it('clones the runtime metadata and warns once for malformed presentation metadata', () => {

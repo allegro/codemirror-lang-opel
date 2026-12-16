@@ -283,7 +283,7 @@ describe('runtime inference regressions', () => {
     }
     const issues: OpelRuntimeIssue[] = [];
     lint('1', {
-      runtime: { globals: { deep: schema } },
+      runtime: { schemas: { Deep: schema } },
       onRuntimeIssues: (next) => issues.push(...next),
     });
     expect(issues).toContainEqual(

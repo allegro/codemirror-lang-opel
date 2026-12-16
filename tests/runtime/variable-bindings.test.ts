@@ -1,15 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type { OpelRuntime } from '../../src/types';
+import { geometryRuntime } from '../support/geometry-runtime';
 import { lint } from '../support/test-utils';
-
-const runtime: OpelRuntime = {
-  globals: { axisScale: { type: 'string' } },
-};
 
 describe('runtime-aware variable bindings', () => {
   it('errors once when a local shadows a runtime global and resolves reads locally', () => {
     const source = 'val axisScale = 1; axisScale - axisScale';
-    const diagnostics = lint(source, { runtime });
+    const diagnostics = lint(source, { runtime: geometryRuntime });
 
     expect(diagnostics).toEqual([
       expect.objectContaining({
@@ -26,7 +22,9 @@ describe('runtime-aware variable bindings', () => {
   });
 
   it('reports both shadowing and unused locals at the declaration', () => {
-    const diagnostics = lint('val axisScale = 1; 0', { runtime });
+    const diagnostics = lint('val axisScale = 1; 0', {
+      runtime: geometryRuntime,
+    });
 
     expect(diagnostics).toHaveLength(2);
     expect(diagnostics.map((diagnostic) => diagnostic.message)).toEqual(
@@ -44,7 +42,7 @@ describe('runtime-aware variable bindings', () => {
 
   it('resolves the initializer against the global before adding the local binding', () => {
     const diagnostics = lint('val axisScale = axisScale; axisScale', {
-      runtime,
+      runtime: geometryRuntime,
     });
 
     expect(diagnostics).toHaveLength(1);
@@ -55,13 +53,7 @@ describe('runtime-aware variable bindings', () => {
 
   it('errors when a local val uses a runtime function name', () => {
     const diagnostics = lint('val sketch = 1; sketch', {
-      runtime: {
-        functions: {
-          sketch: {
-            signatures: [{ parameters: [], returns: { type: 'integer' } }],
-          },
-        },
-      },
+      runtime: geometryRuntime,
     });
 
     expect(diagnostics).toEqual([

@@ -128,7 +128,7 @@ A method receiver can be a primitive type such as `string` or `integer`, or the 
 
 For union receivers, the linter checks method availability and arguments separately for each alternative. A call supported by every alternative is accepted, one supported by only some warns, and one supported by none errors. Unknown receiver types remain permissive. Successful alternatives contribute their return schemas independently of metadata order. Named aliases take precedence over primitive registrations, and integer registrations take precedence over number registrations within each alternative.
 
-Calls on resolved values with unknown callability remain permissive; known non-callable values produce errors. Precise signatures are not inferred for functions returned by lambdas or selected by conditionals. Unary `-` on numeric literals and `!` on boolean literals retain their calculated results; other arithmetic uses type inference without constant folding.
+Calls on resolved values with unknown callability remain permissive; known non-callable values produce errors. Precise signatures are not inferred for functions returned by lambdas or selected by conditionals. The linter keeps the exact result for unary `-` on numeric literals, `!` on boolean literals, and `+` on two string literals. For other arithmetic, it infers only the type.
 
 Declare global functions in `runtime.functions`. Callable global schemas, including those reached through a reference, are configuration errors. Non-array `enum` values and invalid callable definitions nested in schemas also cause configuration errors. These errors are reported through `onRuntimeIssues` during setup and disable the entire runtime snapshot.
 

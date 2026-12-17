@@ -20,6 +20,8 @@ export type SchemaValue = {
   schema: OpelSchema;
   root?: OpelSchema;
   literal?: unknown;
+  literalItems?: readonly SchemaValue[];
+  literalProperties?: ReadonlyMap<string, SchemaValue>;
 };
 
 type SchemaPair = readonly [OpelSchema, OpelSchema];
@@ -133,10 +135,7 @@ function isSchemaVariantCompatible(
 
   if (sourceObject.const !== undefined) {
     return isValueCompatibleWithSchema(
-      {
-        schema: { type: valueType(sourceObject.const) as OpelPrimitive },
-        literal: sourceObject.const,
-      },
+      schemaValueForLiteral(sourceObject.const),
       targetSchema,
       targetRoot,
       runtime
@@ -145,7 +144,7 @@ function isSchemaVariantCompatible(
   if (Array.isArray(sourceObject.enum)) {
     return sourceObject.enum.every((value) =>
       isValueCompatibleWithSchema(
-        { schema: { type: valueType(value) as OpelPrimitive }, literal: value },
+        schemaValueForLiteral(value),
         targetSchema,
         targetRoot,
         runtime
@@ -399,6 +398,59 @@ function isObjectSchemaCompatible(
   return true;
 }
 
+function schemaValueForLiteral(literal: unknown): SchemaValue {
+  return { schema: { type: valueType(literal) as OpelPrimitive }, literal };
+}
+
+function literalType(value: SchemaValue, runtime: OpelRuntime): string {
+  if (typeof value.literal === 'number') {
+    // The inferred schema can retain a fractional part that JavaScript rounded away.
+    const types = getSchemaTypes(
+      value.schema,
+      value.root ?? value.schema,
+      runtime
+    );
+    if (types.length === 1 && (types[0] === 'number' || types[0] === 'integer')) {
+      return types[0];
+    }
+  }
+  return valueType(value.literal);
+}
+
+function hasMatchingNumericTypes(
+  value: SchemaValue,
+  expected: unknown,
+  runtime: OpelRuntime
+): boolean {
+  if (typeof value.literal === 'number' || typeof expected === 'number') {
+    return literalType(value, runtime) === valueType(expected);
+  }
+  if (value.literalItems && Array.isArray(expected)) {
+    return value.literalItems.every((item, index) =>
+      hasMatchingNumericTypes(item, expected[index], runtime)
+    );
+  }
+  if (value.literalProperties && isRecord(expected)) {
+    for (const [name, property] of value.literalProperties) {
+      if (!hasMatchingNumericTypes(property, expected[name], runtime)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function matchesLiteralConstraint(
+  value: SchemaValue,
+  expected: unknown,
+  runtime: OpelRuntime
+): boolean {
+  return (
+    literalEqual(value.literal, expected) &&
+    hasMatchingNumericTypes(value, expected, runtime)
+  );
+}
+
 /** Known literals use value constraints; other values use inferred schemas. */
 export function isValueCompatibleWithSchema(
   value: SchemaValue,
@@ -421,6 +473,7 @@ export function isValueCompatibleWithSchema(
       runtime
     );
   }
+  const type = literalType(value, runtime);
   for (const resolution of resolveSchemaVariants(schema, root, runtime)) {
     const variant = resolution.schema;
     if (variant === true) {
@@ -431,17 +484,16 @@ export function isValueCompatibleWithSchema(
     }
     if (
       variant.const !== undefined &&
-      !literalEqual(value.literal, variant.const)
+      !matchesLiteralConstraint(value, variant.const, runtime)
     ) {
       continue;
     }
     if (
       variant.enum &&
-      !variant.enum.some((item) => literalEqual(item, value.literal))
+      !variant.enum.some((item) => matchesLiteralConstraint(value, item, runtime))
     ) {
       continue;
     }
-    const type = valueType(value.literal);
     if (!schemaAllowsType(variant, type, resolution.root, runtime)) {
       continue;
     }
@@ -455,9 +507,9 @@ export function isValueCompatibleWithSchema(
       type === 'array' &&
       variant.items !== undefined &&
       Array.isArray(value.literal) &&
-      !value.literal.every((item) =>
+      !value.literal.every((item, index) =>
         isValueCompatibleWithSchema(
-          { schema: { type: valueType(item) as OpelPrimitive }, literal: item },
+          value.literalItems?.[index] ?? schemaValueForLiteral(item),
           variant.items as OpelSchema,
           resolution.root,
           runtime
@@ -492,6 +544,8 @@ function isObjectCompatibleWithSchema(
     return false;
   }
   for (const [name, child] of Object.entries(literal)) {
+    const childValue =
+      value.literalProperties?.get(name) ?? schemaValueForLiteral(child);
     const propertySchemas = [
       ...(Object.prototype.hasOwnProperty.call(properties, name)
         ? [properties[name] as OpelSchema]
@@ -501,7 +555,7 @@ function isObjectCompatibleWithSchema(
     if (
       !propertySchemas.every((propertySchema) =>
         isValueCompatibleWithSchema(
-          { schema: child as OpelSchema, literal: child },
+          childValue,
           propertySchema,
           root,
           runtime
@@ -518,7 +572,7 @@ function isObjectCompatibleWithSchema(
       schema.additionalProperties &&
       schema.additionalProperties !== true &&
       !isValueCompatibleWithSchema(
-        { schema: child as OpelSchema, literal: child },
+        childValue,
         schema.additionalProperties as OpelSchema,
         root,
         runtime

@@ -38,6 +38,40 @@ const runtime = {
   },
 } as const;
 
+const integerSubstrOptions = {
+  runtime: {
+    functions: {
+      substr: {
+        signatures: [
+          {
+            parameters: [
+              { name: 'text', schema: { type: 'string' } },
+              { name: 'start', schema: { type: 'integer' } },
+            ],
+            returns: { type: 'string' },
+          },
+        ],
+      },
+    },
+    methods: {
+      string: {
+        length: {
+          signatures: [{ parameters: [], returns: { type: 'integer' } }],
+        },
+      },
+    },
+  },
+} as const;
+
+const possibleNumberSubstrOptions = {
+  runtime: {
+    ...integerSubstrOptions.runtime,
+    globals: {
+      possibleNumber: { anyOf: [{ type: 'integer' }, {}] },
+    },
+  },
+} as const;
+
 describe('runtime-aware semantics', () => {
   it('reports unknown symbols and functions with or without runtime metadata', () => {
     expect(
@@ -1163,6 +1197,260 @@ describe('runtime-aware semantics', () => {
       )
     ).toBe(true);
   });
+
+  it('preserves integer addition, subtraction, and multiplication for integer parameters', () => {
+    expect(
+      lint(
+        "val text = 'sample'; substr(text, text.length() - 3)",
+        integerSubstrOptions
+      )
+    ).toEqual([]);
+    expect(
+      lint(
+        "val text = 'sample'; substr(text, text.length() + 3)",
+        integerSubstrOptions
+      )
+    ).toEqual([]);
+    expect(
+      lint(
+        "val text = 'sample'; substr(text, text.length() * 3)",
+        integerSubstrOptions
+      )
+    ).toEqual([]);
+    expect(
+      lint("substr('sample', 2 + 3 * 4 - 1)", integerSubstrOptions)
+    ).toEqual([]);
+  });
+
+  it('rejects fractional results and division for integer parameters', () => {
+    for (const operator of ['-', '+', '*', '/']) {
+      const fractionalStart = lint(
+        `val text = 'sample'; substr(text, text.length() ${operator} 3.5)`,
+        integerSubstrOptions
+      );
+      expect(fractionalStart).toHaveLength(1);
+      expect(fractionalStart[0].message).toContain(
+        'not assignable to parameter of type \'integer\''
+      );
+    }
+
+    const dividedStart = lint(
+      "val text = 'sample'; substr(text, text.length() / 3)",
+      integerSubstrOptions
+    );
+    expect(dividedStart).toHaveLength(1);
+    expect(dividedStart[0].message).toContain(
+      'not assignable to parameter of type \'integer\''
+    );
+  });
+
+  it('rejects a high-precision fractional literal for an integer parameter', () => {
+    const diagnostics = lint(
+      "val text = 'sample'; substr(text, text.length() - 1.00000000000000001)",
+      integerSubstrOptions
+    );
+
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0].message).toContain(
+      'not assignable to parameter of type \'integer\''
+    );
+  });
+
+  it.each(['possibleNumber - 1', '-possibleNumber', '-possibleNumber - 1'])(
+    'does not preserve integer type with an unconstrained alternative in %s',
+    (expression) => {
+      const diagnostics = lint(
+        `substr('sample', ${expression})`,
+        possibleNumberSubstrOptions
+      );
+
+      expect(diagnostics).toHaveLength(1);
+      expect(diagnostics[0].message).toContain(
+        'not assignable to parameter of type \'integer\''
+      );
+    }
+  );
+
+  it('rejects a negated number or string for an integer parameter', () => {
+    expect(
+      lint("substr('sample', -(x + 1))", {
+        runtime: {
+          ...integerSubstrOptions.runtime,
+          globals: { x: { anyOf: [{ type: 'integer' }, {}] } },
+        },
+      })
+    ).toEqual([
+      expect.objectContaining({
+        message:
+          "Type mismatch: argument of type 'number' is not assignable to parameter of type 'integer'.",
+      }),
+    ]);
+  });
+
+  it('preserves the integer type when negating a known integer result', () => {
+    expect(
+      lint("substr('sample', -(x + 1))", {
+        runtime: {
+          ...integerSubstrOptions.runtime,
+          globals: { x: { type: 'integer' } },
+        },
+      })
+    ).toEqual([]);
+  });
+
+  it.each(['-idx', '-settings.start', '-null'])(
+    'infers integer when negating an integer or null in %s',
+    (expression) => {
+      const options = {
+        runtime: {
+          ...integerSubstrOptions.runtime,
+          globals: {
+            idx: { type: 'integer', nullable: true },
+            settings: {
+              type: 'object',
+              properties: { start: { type: 'integer' } },
+            },
+          },
+        },
+      } as const;
+      expect(lint(`substr('sample', ${expression})`, options)).toEqual([]);
+      expect(lint(`substr(${expression}, 0)`, options)).toEqual([
+        expect.objectContaining({
+          message:
+            "Type mismatch: argument of type 'integer' is not assignable to parameter of type 'string'.",
+        }),
+      ]);
+    }
+  );
+
+  it.each([
+    ['numeric(possibleNumber + 1 - 1)', 'number | string'],
+    ['numeric((possibleNumber + 1) - 1)', 'number | string'],
+    ["numeric(selector + '!' - 1)", 'string'],
+    ["numeric((selector + '!') - 1)", 'string'],
+  ])(
+    'rejects subtraction when the intermediate result may be a string in %s',
+    (source, intermediateType) => {
+      const from = source.lastIndexOf('-');
+      expect(
+        lint(source, {
+          runtime: {
+            globals: {
+              ...possibleNumberSubstrOptions.runtime.globals,
+              selector: true,
+            },
+            functions: {
+              numeric: {
+                signatures: [
+                  { parameters: [{ schema: { type: 'number' } }], returns: true },
+                ],
+              },
+            },
+          },
+        })
+      ).toEqual([
+        {
+          from,
+          to: from + 1,
+          severity: 'error',
+          message: `Operator '-' cannot be applied to types '${intermediateType}' and 'integer'. Expected both sides to be numbers.`,
+        },
+      ]);
+    }
+  );
+
+  it.each([
+    ['substr(possibleNumber + 1, 0)', 'string'],
+    ["substr('sample', possibleNumber + 1)", 'integer'],
+  ])(
+    'keeps both numeric and string results possible in %s',
+    (expression, parameterType) => {
+      expect(lint(expression, possibleNumberSubstrOptions)).toEqual([
+        expect.objectContaining({
+          message: `Type mismatch: argument of type 'number | string' is not assignable to parameter of type '${parameterType}'.`,
+        }),
+      ]);
+    }
+  );
+
+  it.each([
+    "y + '2'",
+    "'2' + y",
+    "y + ('1' + '2')",
+    'y + numericText',
+    'y + text',
+    "y + '1E2147483648'",
+    "y + '1.0E2147483649'",
+    "y + '1E٢١٤٧٤٨٣٦٤٨'",
+  ])(
+    'keeps a numeric result possible in %s without accepting it as a number',
+    (expression) => {
+      expect(
+        lint(`numeric(${expression})`, {
+          runtime: {
+            globals: {
+              y: { anyOf: [{ type: 'string' }, true] },
+              numericText: { enum: ['!', '2'] },
+              text: { type: 'string' },
+            },
+            functions: {
+              numeric: {
+                signatures: [
+                  { parameters: [{ schema: { type: 'number' } }], returns: true },
+                ],
+              },
+            },
+          },
+        })
+      ).toEqual([
+        expect.objectContaining({
+          message:
+            "Type mismatch: argument of type 'number | string' is not assignable to parameter of type 'number'.",
+        }),
+      ]);
+    }
+  );
+
+  it.each(["y + 'p2'", "y + ('p' + '2')"])(
+    'infers a string for the nondecimal concatenation %s',
+    (expression) => {
+      expect(
+        lint(`substr(${expression}, 0)`, {
+          runtime: {
+            ...integerSubstrOptions.runtime,
+            globals: { y: { anyOf: [{ type: 'string' }, true] } },
+          },
+        })
+      ).toEqual([]);
+    }
+  );
+
+  it.each([
+    "y + '1E2147483649'",
+    "'1E2147483649' + y",
+    "y + '1.2E-2147483647'",
+    "y + '1E٢١٤٧٤٨٣٦٤٩'",
+  ])('infers a string when the decimal scale overflows in %s', (expression) => {
+    expect(
+      lint(`substr(${expression}, 0)`, {
+        runtime: {
+          ...integerSubstrOptions.runtime,
+          globals: { y: { anyOf: [{ type: 'string' }, true] } },
+        },
+      })
+    ).toEqual([]);
+  });
+
+  it.each(["2 + '2'", "'2' + 2"])(
+    'rejects known mixed operand types in %s',
+    (expression) => {
+      expect(lint(expression)).toEqual([
+        expect.objectContaining({
+          message: expect.stringContaining("Operator '+' cannot be applied"),
+        }),
+      ]);
+    }
+  );
 
   it('reports arithmetic applied to booleans on either side', () => {
     for (const expression of ['true + false', 'true + 1', '1 + false']) {

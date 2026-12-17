@@ -44,8 +44,8 @@ const EXPRESSION_NODES = new Set<string>([
   NODE.AndExpression,
   NODE.EqualityExpression,
   NODE.RelationalExpression,
-  NODE.AdditiveExpression,
-  NODE.MultiplyExpression,
+  NODE.AdditionSubtractionExpression,
+  NODE.MultiplicationDivisionExpression,
   NODE.UnaryExpression,
   NODE.Primary,
   NODE.Atom,
@@ -161,28 +161,35 @@ function schemaRootForValue(value: Value): OpelSchema {
   return value.root ?? value.schema;
 }
 
-// A definite type requires evidence from every possible alternative.
+function valueTypeAlternatives(value: Value, runtime: OpelRuntime) {
+  const types = value.mayReadNull ? ['null'] : [];
+  let hasUnknown = false;
+  const variants = resolveSchemaVariants(
+    value.schema,
+    schemaRootForValue(value),
+    runtime
+  );
+  for (const variant of variants) {
+    if (variant.schema === false) {
+      continue;
+    }
+    const variantTypes = getSchemaTypes(variant.schema, variant.root, runtime);
+    hasUnknown ||= variantTypes.length === 0;
+    types.push(...variantTypes);
+  }
+  return { types, hasUnknown };
+}
+
 function valueHasOnlyTypes(
   value: Value,
   runtime: OpelRuntime,
   allowedTypes: readonly string[]
 ): boolean {
-  if (value.mayReadNull && !allowedTypes.includes('null')) {
-    return false;
-  }
-  const possible = resolveSchemaVariants(
-    value.schema,
-    schemaRootForValue(value),
-    runtime
-  ).filter((variant) => variant.schema !== false);
+  const { types, hasUnknown } = valueTypeAlternatives(value, runtime);
   return (
-    (!!value.mayReadNull || possible.length > 0) &&
-    possible.every((variant) => {
-      const types = getSchemaTypes(variant.schema, variant.root, runtime);
-      return (
-        types.length > 0 && types.every((type) => allowedTypes.includes(type))
-      );
-    })
+    !hasUnknown &&
+    types.length > 0 &&
+    types.every((type) => allowedTypes.includes(type))
   );
 }
 
@@ -436,12 +443,18 @@ function analyzeExpression(
     case NODE.StringLiteral: {
       const literal = readLiteralValue(node, ctx.source);
       if (literal.hasLiteralValue) {
+        const numericText =
+          node.name === NODE.Number
+            ? ctx.source.slice(node.from, node.to)
+            : undefined;
         return {
-          schema: { type: valueType(literal.value) as OpelPrimitive },
+          schema: {
+            type: (numericText
+              ? numericLiteralType(numericText)
+              : valueType(literal.value)) as OpelPrimitive,
+          },
           literal: literal.value,
-          ...(node.name === NODE.Number
-            ? { numericText: ctx.source.slice(node.from, node.to) }
-            : {}),
+          ...(numericText ? { numericText } : {}),
         };
       }
       break;
@@ -495,25 +508,33 @@ function analyzeUnary(
   }
   if (typeof operand.literal === 'number') {
     const literal = -operand.literal;
+    const numericText = operand.numericText
+      ? `-${operand.numericText}`
+      : undefined;
     return {
-      schema: { type: valueType(literal) as OpelPrimitive },
+      schema: {
+        type: (numericText
+          ? numericLiteralType(numericText)
+          : valueType(literal)) as OpelPrimitive,
+      },
       literal,
       error: operand.error,
-      numericText: operand.numericText ? `-${operand.numericText}` : undefined,
+      numericText,
     };
   }
   let schema: OpelSchema = true;
-  const types = getSchemaTypes(
-    operand.schema,
-    schemaRootForValue(operand),
-    ctx.runtime
-  );
+  const { types, hasUnknown } = valueTypeAlternatives(operand, ctx.runtime);
+  // Negation treats null as zero.
   if (
-    types.length > 0 &&
-    types.every((type) => type === 'integer' || type === 'number')
+    hasUnknown ||
+    types.some(
+      (type) => type === 'integer' || type === 'number' || type === 'null'
+    )
   ) {
+    const isInteger =
+      !hasUnknown && types.every((type) => type === 'integer' || type === 'null');
     schema = {
-      type: types.every((type) => type === 'integer') ? 'integer' : 'number',
+      type: isInteger ? 'integer' : 'number',
     };
   }
   return { schema, error: operand.error };
@@ -1762,10 +1783,11 @@ function analyzeAtom(
   const number = node.getChild(NODE.Number);
   if (number) {
     const value = readLiteralValue(number, ctx.source).value;
+    const numericText = ctx.source.slice(number.from, number.to);
     return {
-      schema: { type: valueType(value) as OpelPrimitive },
+      schema: { type: numericLiteralType(numericText) as OpelPrimitive },
       literal: value,
-      numericText: ctx.source.slice(number.from, number.to),
+      numericText,
     };
   }
   const string = node.getChild(NODE.StringLiteral);
@@ -1826,12 +1848,13 @@ function analyzeList(
   if (nullableIndices.size > 0) {
     NULLABLE_LIST_INDICES.set(schema, nullableIndices);
   }
-  return {
-    schema,
-    literal: values.every((value) => value.literal !== undefined)
-      ? values.map((value) => value.literal)
-      : undefined,
-  };
+  return values.every((value) => value.literal !== undefined)
+    ? {
+        schema,
+        literal: values.map((value) => value.literal),
+        literalItems: values,
+      }
+    : { schema };
 }
 
 type MapKeyNames = {
@@ -2040,6 +2063,7 @@ function analyzeMap(
       root: schemaRootForValue(value),
     }));
   const literal: Record<string, unknown> = Object.create(null);
+  const literalProperties = new Map<string, SchemaValue>();
   let hasLiteral = true;
   for (const entry of remaining) {
     const name = entry.guaranteedName;
@@ -2047,6 +2071,7 @@ function analyzeMap(
       hasLiteral = false;
     } else {
       literal[name] = entry.value.literal;
+      literalProperties.set(name, entry.value);
     }
   }
   return {
@@ -2056,7 +2081,7 @@ function analyzeMap(
       additionalEntries,
       nullableProperties
     ),
-    literal: hasLiteral ? literal : undefined,
+    ...(hasLiteral ? { literal, literalProperties } : {}),
   };
 }
 
@@ -2081,6 +2106,12 @@ function analyzeOperators(
   }
   if (parts.length > 0) {
     const values = parts.map((part) => analyzeExpression(part, env, ctx));
+    if (
+      node.name === NODE.AdditionSubtractionExpression ||
+      node.name === NODE.MultiplicationDivisionExpression
+    ) {
+      return analyzeArithmetic(node, values, ctx);
+    }
     if (node.name === NODE.RelationalExpression) {
       const operators = [
         ...node.getChildren(NODE.GreaterThan),
@@ -2114,39 +2145,6 @@ function analyzeOperators(
           ...(condition ? { condition: { evaluate: condition } } : {}),
         };
       }
-    }
-    if (
-      node.name === NODE.AdditiveExpression ||
-      node.name === NODE.MultiplyExpression
-    ) {
-      if (validateArithmeticOperands(node, values, ctx)) {
-        return { schema: ANY_VALUE_SCHEMA, error: true };
-      }
-    }
-    if (
-      node.name === NODE.AdditiveExpression &&
-      node.getChildren(NODE.Plus).length > 0
-    ) {
-      const operandTypes = values.map((value) =>
-        getSchemaTypes(value.schema, schemaRootForValue(value), ctx.runtime)
-      );
-      if (operandTypes.some((types) => types.length === 0)) {
-        // A host's implicit conversions can make mixed addition concatenate.
-        return { schema: true };
-      }
-      if (operandTypes.every((types) => types.includes('string'))) {
-        return { schema: { type: 'string' } };
-      }
-    }
-    if (
-      (node.name === NODE.AdditiveExpression &&
-        (node.getChildren(NODE.Plus).length > 0 ||
-          node.getChildren(NODE.Minus).length > 0)) ||
-      (node.name === NODE.MultiplyExpression &&
-        (node.getChildren(NODE.Multiply).length > 0 ||
-          node.getChildren(NODE.Divide).length > 0))
-    ) {
-      return { schema: { type: 'number' } };
     }
     return values[values.length - 1];
   }
@@ -2262,72 +2260,208 @@ function evaluateLogicalCondition(
   return condition;
 }
 
-// Every pair of known union alternatives must accept the operator; unknown types stay permissive.
-function validateArithmeticOperands(
+function analyzeArithmetic(
   node: SyntaxNode,
   values: Value[],
   ctx: SemanticContext
-): boolean {
+): Value {
   const operators = [
     ...node.getChildren(NODE.Plus),
     ...node.getChildren(NODE.Minus),
     ...node.getChildren(NODE.Multiply),
     ...node.getChildren(NODE.Divide),
   ].sort((left, right) => left.from - right.from);
-  let invalid = false;
 
+  // Operators at the same precedence use the preceding result as their left operand.
+  let result = values[0];
   for (let index = 0; index < operators.length; index++) {
     const operator = operators[index];
-    const left = values[index];
     const right = values[index + 1];
-    if (!left || !right) {
-      continue;
+    if (!right) {
+      break;
     }
-    if (hasInvalidFunctionOperand([left, right], ctx.runtime)) {
-      addInvalidFunctionOperandDiagnostic(operator, ctx);
-      invalid = true;
-      continue;
-    }
-
-    const leftTypes = getSchemaTypes(
-      left.schema,
-      schemaRootForValue(left),
-      ctx.runtime
-    );
-    const rightTypes = getSchemaTypes(
-      right.schema,
-      schemaRootForValue(right),
-      ctx.runtime
-    );
-    const knownLeftTypes = leftTypes.filter((type) => type !== 'never');
-    const knownRightTypes = rightTypes.filter((type) => type !== 'never');
     if (
-      knownLeftTypes.length === 0 ||
-      knownRightTypes.length === 0 ||
-      knownLeftTypes.every((leftType) =>
-        knownRightTypes.every((rightType) =>
-          isValidArithmeticPair(operator.name, leftType, rightType)
-        )
-      )
+      result.error ||
+      right.error ||
+      hasInvalidArithmeticOperands(operator, result, right, ctx)
     ) {
-      continue;
+      return { schema: ANY_VALUE_SCHEMA, error: true };
     }
-
-    const operatorText = ctx.source.slice(operator.from, operator.to);
-    const expected =
-      operatorText === '+'
-        ? 'both sides to be numbers or both strings (hint: use toString() on one side if needed)'
-        : 'both sides to be numbers';
-    addDiagnostic(
-      operator,
-      'error',
-      `Operator '${operatorText}' cannot be applied to types '${valueDescription(left, ctx)}' and '${valueDescription(right, ctx)}'. Expected ${expected}.`,
-      ctx.diagnostics
-    );
-    invalid = true;
+    if (
+      operator.name === NODE.Plus &&
+      typeof result.literal === 'string' &&
+      typeof right.literal === 'string'
+    ) {
+      result = {
+        schema: { type: 'string' },
+        literal: result.literal + right.literal,
+      };
+    } else {
+      result = {
+        schema: arithmeticResultSchema(
+          operator.name,
+          result,
+          right,
+          ctx.runtime
+        ),
+      };
+    }
   }
 
-  return invalid;
+  return result;
+}
+
+// Every pair of known union alternatives must accept the operator; unknown types stay permissive.
+function hasInvalidArithmeticOperands(
+  operator: SyntaxNode,
+  left: Value,
+  right: Value,
+  ctx: SemanticContext
+): boolean {
+  if (hasInvalidFunctionOperand([left, right], ctx.runtime)) {
+    addInvalidFunctionOperandDiagnostic(operator, ctx);
+    return true;
+  }
+
+  const knownTypes = (value: Value) =>
+    getSchemaTypes(value.schema, schemaRootForValue(value), ctx.runtime).filter(
+      (type) => type !== 'never'
+    );
+  const leftTypes = knownTypes(left);
+  const rightTypes = knownTypes(right);
+  if (
+    leftTypes.every((leftType) =>
+      rightTypes.every((rightType) =>
+        isValidArithmeticPair(operator.name, leftType, rightType)
+      )
+    )
+  ) {
+    return false;
+  }
+
+  const operatorText = ctx.source.slice(operator.from, operator.to);
+  const expected =
+    operator.name === NODE.Plus
+      ? 'both sides to be numbers or both strings (hint: use toString() on one side if needed)'
+      : 'both sides to be numbers';
+  addDiagnostic(
+    operator,
+    'error',
+    `Operator '${operatorText}' cannot be applied to types '${valueDescription(left, ctx)}' and '${valueDescription(right, ctx)}'. Expected ${expected}.`,
+    ctx.diagnostics
+  );
+  return true;
+}
+
+function arithmeticResultSchema(
+  operatorName: string,
+  left: Value,
+  right: Value,
+  runtime: OpelRuntime
+): OpelSchema {
+  if (operatorName === NODE.Divide) {
+    return { type: 'number' };
+  }
+
+  const operands = [left, right];
+  const operandTypes = operands.map((value) =>
+    valueTypeAlternatives(value, runtime)
+  );
+  if (operatorName === NODE.Plus) {
+    const hasUnknown = operandTypes.some((operand) => operand.hasUnknown);
+    if (hasUnknown) {
+      const stringOperand = operands.find((_, index) => {
+        const { types, hasUnknown } = operandTypes[index];
+        return (
+          !hasUnknown &&
+          types.length > 0 &&
+          types.every((type) => type === 'string')
+        );
+      });
+      if (stringOperand) {
+        // Opbox can add a decimal string numerically in either operand position.
+        return {
+          type: couldBeDecimalString(stringOperand, runtime)
+            ? ['number', 'string']
+            : 'string',
+        };
+      }
+    }
+
+    if (operandTypes.some(({ types }) => types.length === 0)) {
+      return ANY_VALUE_SCHEMA;
+    }
+    if (hasUnknown) {
+      return { type: ['number', 'string'] };
+    }
+    if (operandTypes.every(({ types }) => types.includes('string'))) {
+      return { type: 'string' };
+    }
+  }
+
+  const bothIntegers = operandTypes.every(
+    ({ types, hasUnknown }) =>
+      !hasUnknown &&
+      types.length > 0 &&
+      types.every((type) => type === 'integer')
+  );
+  return { type: bothIntegers ? 'integer' : 'number' };
+}
+
+const DECIMAL_STRING = new RegExp(
+  '^[+-]?(?:\\p{Nd}+(?:\\.(\\p{Nd}*))?|\\.(\\p{Nd}+))(?:[eE]([+-]?\\p{Nd}+))?$',
+  'u'
+);
+const DECIMAL_DIGIT = new RegExp('\\p{Nd}', 'u');
+const DECIMAL_SCALE_LIMIT = 2 ** 31;
+
+function isConvertibleDecimalString(value: unknown): boolean {
+  if (typeof value !== 'string') {
+    return false;
+  }
+  const decimal = DECIMAL_STRING.exec(value);
+  // BigDecimal reads UTF-16 code units and rejects supplementary digits.
+  if (!decimal || /[\uD800-\uDFFF]/.test(value)) {
+    return false;
+  }
+  const [, fractionAfterInteger, fractionOnly, exponentText = '0'] = decimal;
+  const fractionLength = (fractionAfterInteger ?? fractionOnly ?? '').length;
+  // Each run of Unicode decimal digits is made up of consecutive sets of ten.
+  const exponent = Number(
+    exponentText.replace(/[^0-9+-]/g, (digit) => {
+      const code = digit.charCodeAt(0);
+      let start = code;
+      while (DECIMAL_DIGIT.test(String.fromCharCode(start - 1))) {
+        start--;
+      }
+      return String((code - start) % 10);
+    })
+  );
+  const scale = fractionLength - exponent;
+  return scale >= -DECIMAL_SCALE_LIMIT && scale < DECIMAL_SCALE_LIMIT;
+}
+
+function couldBeDecimalString(value: Value, runtime: OpelRuntime): boolean {
+  if (value.literal !== undefined) {
+    return isConvertibleDecimalString(value.literal);
+  }
+  return resolveSchemaVariants(
+    value.schema,
+    schemaRootForValue(value),
+    runtime
+  ).some(({ schema }) => {
+    const constraints = schemaObject(schema);
+    if (!constraints) {
+      return schema === true;
+    }
+    if (constraints.const !== undefined) {
+      return isConvertibleDecimalString(constraints.const);
+    }
+    return (
+      !Array.isArray(constraints.enum) ||
+      constraints.enum.some(isConvertibleDecimalString)
+    );
+  });
 }
 
 function hasInvalidFunctionOperand(
@@ -2781,6 +2915,13 @@ function readLiteralValue(
     }
   }
   return { hasLiteralValue: false };
+}
+
+function numericLiteralType(source: string): 'integer' | 'number' {
+  const fractionalDigits = source.match(/\.(\d+)$/)?.[1];
+  return fractionalDigits && /[1-9]/.test(fractionalDigits)
+    ? 'number'
+    : 'integer';
 }
 
 function staticStringKey(node: SyntaxNode, source: string): string | undefined {

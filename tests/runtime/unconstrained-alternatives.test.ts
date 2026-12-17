@@ -90,11 +90,16 @@ describe('unconstrained inference alternatives', () => {
     ).toBe(true);
   });
 
-  it.each(["pick(selector) + '!'", "'!' + pick(selector)"])(
+  it.each([
+    "pick(selector) + '!'",
+    "'!' + pick(selector)",
+    'pick(selector) + suffix',
+  ])(
     'allows string concatenation with an unknown result: %s',
     (expression) => {
       const runtime: OpelRuntime = {
         ...geometryRuntime,
+        globals: { ...geometryRuntime.globals, suffix: { const: '!' } },
         functions: {
           ...geometryRuntime.functions,
           pick: {

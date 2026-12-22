@@ -269,16 +269,27 @@ export function visibleBindingsAt(
   context: RuntimeContext
 ) {
   const ctx = createSemanticContext(source, context);
-  const path: SyntaxNode[] = [];
   // Lezer can end an unfinished expression before the whitespace at the cursor.
   const anchor = source.slice(0, position).trimEnd().length;
-  let node: SyntaxNode | null = tree.resolveInner(anchor, -1);
-  for (; node; node = node.parent) {
+  const env = environmentAt(tree.resolveInner(anchor, -1), position, ctx);
+  for (const [name, binding] of env) {
+    env.set(name, { ...binding, value: valueInScope(env, binding.value, ctx) });
+  }
+  return env;
+}
+
+function environmentAt(
+  anchor: SyntaxNode,
+  position: number,
+  ctx: SemanticContext
+): Environment {
+  const path: SyntaxNode[] = [];
+  for (let node: SyntaxNode | null = anchor; node; node = node.parent) {
     path.push(node);
   }
 
   let env = createEnvironment();
-  for (const node of path.reverse()) {
+  for (const [index, node] of path.reverse().entries()) {
     if (node.name === NODE.Body) {
       bindDeclarations(node, env, ctx, position);
     } else if (node.name === NODE.FunctionInstantiation) {
@@ -304,12 +315,101 @@ export function visibleBindingsAt(
             : condition.whenTrue
         );
       }
+    } else if (
+      node.name === NODE.AndExpression ||
+      node.name === NODE.OrExpression
+    ) {
+      const operand = path[index + 1];
+      if (!operand) {
+        continue;
+      }
+      const isAnd = node.name === NODE.AndExpression;
+      const preceding = node
+        .getChildren(isAnd ? NODE.EqualityExpression : NODE.AndExpression)
+        .filter((child) => child.to <= operand.from);
+      if (preceding.length === 0) {
+        continue;
+      }
+      const condition = evaluateLogicalCondition(
+        preceding.length,
+        env,
+        isAnd ? 'and' : 'or',
+        ctx,
+        (operandIndex, scope) =>
+          analyzeBooleanOperand(preceding[operandIndex], scope, ctx)
+      );
+      env = cloneEnvironment(
+        env,
+        isAnd ? condition.whenTrue : condition.whenFalse
+      );
     }
   }
-  for (const [name, binding] of env) {
-    env.set(name, { ...binding, value: valueInScope(env, binding.value, ctx) });
-  }
   return env;
+}
+
+export function receiverMembersAt(
+  receiver: SyntaxNode,
+  position: number,
+  source: string,
+  context: RuntimeContext
+) {
+  const ctx = createSemanticContext(source, context);
+  const env = environmentAt(receiver, position, ctx);
+  const value = analyzeExpression(receiver, env, ctx);
+  const alternatives = value.error
+    ? []
+    : receiverAlternatives(value, ctx.runtime).filter(
+        ({ type }) => type !== 'null'
+      );
+  const [first] = alternatives;
+  if (!first) {
+    return { fields: [], methods: [] };
+  }
+
+  const objectsByAlternative = alternatives.map(({ schema, root, type }) => ({
+    root,
+    object:
+      type === 'object' || type === 'unknown' ? schemaObject(schema) : null,
+  }));
+  const fieldNames = new Set(
+    objectsByAlternative.flatMap(({ object }) => {
+      const properties = object?.properties;
+      return isRecord(properties) ? Object.keys(properties) : [];
+    })
+  );
+  const fields = [...fieldNames].sort().flatMap((name) => {
+    const definitions = objectsByAlternative.map(({ object, root }) => {
+      if (!object) {
+        return undefined;
+      }
+      const property = resolveExplicitProperty(object, name, root, ctx.runtime);
+      if (property) {
+        return property;
+      }
+      const schema = schemaForAdditionalProperty(object, name);
+      return schema === undefined || schema === false
+        ? undefined
+        : { schema, root: schemaRootFor(schema, root) };
+    });
+    return definitions.every((field) => field !== undefined)
+      ? [{ name, definitions }]
+      : [];
+  });
+
+  const methodNames = new Set(
+    first.receivers.flatMap((receiver) =>
+      Object.keys(methodRegistrations(ctx.runtime, receiver) ?? {})
+    )
+  );
+  const methods = [...methodNames].sort().flatMap((name) => {
+    const callables = alternatives.map(({ receivers }) =>
+      registeredMethod(ctx.runtime, receivers, name)
+    );
+    return callables.every((callable) => callable !== undefined)
+      ? [{ name, callables: [...new Set(callables)] }]
+      : [];
+  });
+  return { fields, methods };
 }
 
 function analyzeScopeBody(
@@ -2533,25 +2633,27 @@ function quoted(value: unknown): string {
   return typeof value === 'string' ? JSON.stringify(value) : String(value);
 }
 
+type CompletionValue = Pick<Value, 'schema' | 'root' | 'mayReadNull'>;
+
 export function completionBaseType(
-  {
-    schema,
-    root = schema,
-    mayReadNull,
-  }: { schema: OpelSchema; root?: OpelSchema; mayReadNull?: boolean },
+  value: CompletionValue | readonly CompletionValue[],
   runtime: OpelRuntime
 ): string {
-  const types = getSchemaTypes(schema, root, runtime);
-  if (types.length === 0) {
-    return 'unknown';
+  const values = 'schema' in value ? [value] : value;
+  const types = new Set<string>();
+  for (const alternative of values) {
+    const { types: resolved, hasUnknown } = valueTypeAlternatives(
+      alternative,
+      runtime
+    );
+    if (hasUnknown) {
+      return 'unknown';
+    }
+    for (const type of resolved) {
+      types.add(type);
+    }
   }
-  if (mayReadNull && !types.includes('null')) {
-    types.push('null');
-  }
-  return types
-    .filter((type) => type !== 'never' || types.length === 1)
-    .sort()
-    .join(' | ');
+  return [...types].sort().join(' | ') || (values.length ? 'never' : 'unknown');
 }
 
 // Show inline compositions without expanding intersections.
@@ -2831,11 +2933,7 @@ function schemaDisplayName(
 function availableMethods(receiver: Value, ctx: SemanticContext): string[] {
   const names = new Set<string>();
   for (const type of methodReceivers(receiver, ctx.runtime)) {
-    const methods =
-      ctx.runtime.methods &&
-      Object.prototype.hasOwnProperty.call(ctx.runtime.methods, type)
-        ? ctx.runtime.methods[type]
-        : undefined;
+    const methods = methodRegistrations(ctx.runtime, type);
     if (methods) {
       Object.keys(methods).forEach((name) => names.add(name));
     }
@@ -3263,15 +3361,73 @@ function methodReceivers(
   const root = schemaRootForValue(receiver);
   const ordered = namedMethodReceivers(receiver.schema, root, runtime);
   for (const type of getSchemaTypes(receiver.schema, root, runtime)) {
-    if (type === 'integer') {
-      ordered.push('integer', 'number');
-    } else if (
-      PRIMITIVE_METHOD_RECEIVERS.includes(type as OpelPrimitiveMethodReceiver)
-    ) {
-      ordered.push(type);
-    }
+    ordered.push(...primitiveMethodReceivers(type));
   }
   return [...new Set(ordered)];
+}
+
+function primitiveMethodReceivers(type: string): OpelMethodReceiver[] {
+  if (type === 'integer') {
+    return ['integer', 'number'];
+  }
+  return PRIMITIVE_METHOD_RECEIVERS.includes(
+    type as OpelPrimitiveMethodReceiver
+  )
+    ? [type]
+    : [];
+}
+
+function receiverAlternatives(receiver: Value, runtime: OpelRuntime) {
+  return resolveSchemaVariants(
+    receiver.schema,
+    schemaRootForValue(receiver),
+    runtime
+  ).flatMap((variant) => {
+    const named = (variant.references ?? []).filter(
+      (reference) =>
+        !PRIMITIVE_METHOD_RECEIVERS.includes(
+          reference as OpelPrimitiveMethodReceiver
+        )
+    );
+    const types = getSchemaTypes(variant.schema, variant.root, runtime);
+    return (types.length > 0 ? types : ['unknown'])
+      .filter((type) => type !== 'never')
+      .map((type) => ({
+        ...variant,
+        type,
+        receivers:
+          type === 'null'
+            ? []
+            : [...new Set([...named, ...primitiveMethodReceivers(type)])],
+      }));
+  });
+}
+
+function methodRegistrations(
+  runtime: OpelRuntime,
+  receiver: OpelMethodReceiver
+) {
+  return runtime.methods &&
+    Object.prototype.hasOwnProperty.call(runtime.methods, receiver)
+    ? runtime.methods[receiver]
+    : undefined;
+}
+
+function registeredMethod(
+  runtime: OpelRuntime,
+  receivers: readonly OpelMethodReceiver[],
+  name: string
+): OpelCallable | undefined {
+  for (const receiver of receivers) {
+    const registrations = methodRegistrations(runtime, receiver);
+    if (
+      registrations &&
+      Object.prototype.hasOwnProperty.call(registrations, name)
+    ) {
+      return registrations[name];
+    }
+  }
+  return undefined;
 }
 
 // Undefined means unknown; null means no registration supports this alternative.
@@ -3280,59 +3436,18 @@ function resolveMethods(
   name: string,
   ctx: SemanticContext
 ): (OpelCallable | null | undefined)[] {
-  return resolveSchemaVariants(
-    receiver.schema,
-    schemaRootForValue(receiver),
-    ctx.runtime
-  )
-    .flatMap((variant) => {
-      const named = (variant.references ?? []).filter(
-        (reference) =>
-          !PRIMITIVE_METHOD_RECEIVERS.includes(
-            reference as OpelPrimitiveMethodReceiver
-          )
-      );
-      const types = getSchemaTypes(variant.schema, variant.root, ctx.runtime);
-      return (types.length > 0 ? types : ['unknown'])
-        .filter((type) => type !== 'never')
-        .map((type) => {
-          if (type === 'null') {
-            return { key: type, callable: null };
-          }
-          const receivers = [
-            ...new Set([
-              ...named,
-              ...(type === 'integer'
-                ? ['integer', 'number']
-                : PRIMITIVE_METHOD_RECEIVERS.includes(
-                      type as OpelPrimitiveMethodReceiver
-                    )
-                  ? [type]
-                  : []),
-            ]),
-          ];
-          let callable: OpelCallable | null | undefined =
-            variant.schema === true ||
-            (type === 'unknown' && named.length === 0)
-              ? undefined
-              : null;
-          for (const receiver of receivers) {
-            const registrations = Object.prototype.hasOwnProperty.call(
-              ctx.runtime.methods ?? {},
-              receiver
-            )
-              ? ctx.runtime.methods?.[receiver]
-              : undefined;
-            if (
-              registrations &&
-              Object.prototype.hasOwnProperty.call(registrations, name)
-            ) {
-              callable = registrations[name];
-              break;
-            }
-          }
-          return { key: JSON.stringify([...receivers, type]), callable };
-        });
+  return receiverAlternatives(receiver, ctx.runtime)
+    .map(({ schema, type, receivers }) => {
+      if (type === 'null') {
+        return { key: type, callable: null };
+      }
+      const unknown =
+        schema === true || (type === 'unknown' && receivers.length === 0);
+      const found = registeredMethod(ctx.runtime, receivers, name);
+      return {
+        key: JSON.stringify([...receivers, type]),
+        callable: found ?? (unknown ? undefined : null),
+      };
     })
     .sort((left, right) => left.key.localeCompare(right.key))
     .map(({ callable }) => callable);
@@ -3440,6 +3555,43 @@ function analyzeMethodCall(
   };
 }
 
+export type ResolvedProperty = SchemaResolution & {
+  declaration?: SchemaResolution;
+};
+
+function resolveExplicitProperty(
+  object: Record<string, unknown>,
+  name: string,
+  root: OpelSchema,
+  runtime: OpelRuntime
+): ResolvedProperty | undefined {
+  const properties = object.properties;
+  const declared =
+    isRecord(properties) &&
+    Object.prototype.hasOwnProperty.call(properties, name)
+      ? (properties[name] as OpelSchema)
+      : undefined;
+  const schemas = [
+    ...(declared === undefined ? [] : [declared]),
+    ...matchingPatternProperties(object, name),
+  ];
+  if (schemas.length === 0) {
+    return undefined;
+  }
+  const schema =
+    schemas.length === 1
+      ? schemas[0]
+      : combineSchemaValues(schemas, root, runtime);
+  return {
+    schema,
+    root: schemaRootFor(schema, root),
+    declaration:
+      declared === undefined
+        ? undefined
+        : { schema: declared, root: schemaRootFor(declared, root) },
+  };
+}
+
 // Distinguish explicit property support from permissive inference fallbacks.
 function resolvePropertyAccess(
   receiver: Value,
@@ -3510,32 +3662,28 @@ function resolvePropertyAccess(
     ) {
       mayReadNull = true;
     }
-    const properties = isRecord(object.properties) ? object.properties : {};
-    const hasProperty = Object.prototype.hasOwnProperty.call(properties, name);
-    const propertySchemas = [
-      ...(hasProperty ? [properties[name] as OpelSchema] : []),
-      ...matchingPatternProperties(object, name),
-    ];
-    if (propertySchemas.length > 0) {
+    const property = resolveExplicitProperty(
+      object,
+      name,
+      resolution.root,
+      ctx.runtime
+    );
+    if (property) {
       hasExplicitSupport = true;
-      const schema =
-        propertySchemas.length === 1
-          ? propertySchemas[0]
-          : combineSchemaValues(propertySchemas, resolution.root, ctx.runtime);
-      const propertyRoot = schemaRootFor(schema, resolution.root);
+      const { schema, root, declaration } = property;
       const callable = schemaObject(schema)?.callable as
         | OpelCallable
         | undefined;
       supports.push({
         schema,
-        root: propertyRoot,
+        root,
         ...(callable ? { callable } : {}),
       });
-      if (node && hasProperty) {
+      if (node && declaration) {
         addDeprecation(
           ctx,
           node,
-          schemaObject(properties[name] as OpelSchema)?.deprecated as
+          schemaObject(declaration.schema)?.deprecated as
             | boolean
             | string
             | undefined

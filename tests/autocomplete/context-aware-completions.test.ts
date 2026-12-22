@@ -1,15 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
-import { Compartment, EditorState } from '@codemirror/state';
+import { Compartment, EditorSelection, EditorState } from '@codemirror/state';
 import type { Extension, TransactionSpec } from '@codemirror/state';
 import { CompletionContext } from '@codemirror/autocomplete';
 import type { CompletionSource } from '@codemirror/autocomplete';
 import type { EditorView } from '@codemirror/view';
 import { opel, opelExtensions, opelLanguage, opelLinter } from '../../src';
-import type { OpelRuntime } from '../../src';
+import type { OpelCallable, OpelRuntime, OpelSchema } from '../../src';
 import { createOpelLanguageSupport } from '../../src/language';
 import { createOpelLintSource } from '../../src/linter';
 import { createRuntimeContext } from '../../src/runtime';
 import { geometryRuntime } from '../support/geometry-runtime';
+import { lint } from '../support/test-utils';
 
 function prepare(input: string, extensions: Extension = opel()) {
   const pos = input.indexOf('│');
@@ -21,10 +22,10 @@ function prepare(input: string, extensions: Extension = opel()) {
   return state;
 }
 
-function completeState(state: EditorState) {
+function completeState(state: EditorState, explicit = true) {
   const pos = state.selection.main.head;
   const [source] = state.languageDataAt<CompletionSource>('autocomplete', pos);
-  const context = new CompletionContext(state, pos, true);
+  const context = new CompletionContext(state, pos, explicit);
   return source(context);
 }
 
@@ -36,9 +37,15 @@ async function labels(input: string, extensions?: Extension) {
   return (await complete(input, extensions))?.options.map(({ label }) => label);
 }
 
-async function applyCompletion(state: EditorState, name: string) {
+async function applyCompletion(
+  state: EditorState,
+  name: string,
+  type?: string
+) {
   const result = await completeState(state);
-  const option = result?.options.find(({ label }) => label === name);
+  const option = result?.options.find(
+    (option) => option.label === name && (!type || option.type === type)
+  );
   if (!result || typeof option?.apply !== 'function') {
     throw new Error(`Expected an apply function for ${name}`);
   }
@@ -669,4 +676,607 @@ describe('runtime function completions', () => {
     );
     expect(onRuntimeIssues).not.toHaveBeenCalled();
   });
+});
+
+describe('runtime member completions', () => {
+  const support = opelExtensions({
+    runtime: geometryRuntime,
+    enableLinter: false,
+  });
+
+  it.each([
+    ['sketch(1).│', ['id', 'kind']],
+    [
+      "val item = sketch(1); if (item != null && item.kind == 'circle') item.│ else null",
+      ['id', 'kind', 'radius', 'circleMethod'],
+    ],
+    [
+      "val item = sketch(1); item != null && item.kind == 'circle' && item.│",
+      ['id', 'kind', 'radius', 'circleMethod'],
+    ],
+    [
+      "val item = sketch(1); item == null || item.kind != 'circle' || item.│",
+      ['id', 'kind', 'radius', 'circleMethod'],
+    ],
+    ['val item = sketch(1); if (item != null) item.│', ['id', 'kind']],
+    ["val wrapper = {'shape': sketch(1)}; wrapper.shape.│", ['id', 'kind']],
+    ["'sketch(1).│'", []],
+    ["'sketch(1).│", []],
+    ['1.2│', []],
+  ])(
+    'infers the receiver at %s on typing and on demand',
+    async (input, expected) => {
+      const state = prepare(input, support);
+      for (const explicit of [true, false]) {
+        const result = await completeState(state, explicit);
+        expect(result?.options.map(({ label }) => label)).toEqual(expected);
+      }
+    }
+  );
+
+  it('shows resolved base types for field completions', async () => {
+    const runtime: OpelRuntime = {
+      globals: {
+        value: {
+          properties: {
+            count: { $ref: 'CountAlias' },
+            enabled: { $ref: '#/$defs/Flag' },
+            label: { const: 'sample' },
+            rate: { type: 'number' },
+            rows: { $ref: 'Rows' },
+            settings: { $ref: 'Settings' },
+            empty: { type: 'null' },
+            optionalCount: { anyOf: [{ $ref: 'Count' }, { type: 'null' }] },
+            anyCount: { anyOf: [{ $ref: 'Count' }, { $ref: 'Note' }] },
+            unspecified: true,
+            impossible: false,
+            retired: { type: 'integer', deprecated: 'Use count' },
+          },
+          $defs: { Flag: { type: 'boolean' } },
+        },
+        mixed: {
+          oneOf: [
+            { properties: { id: { $ref: 'Count' }, note: { type: 'string' } } },
+            { properties: { id: { type: 'string' }, note: { $ref: 'Note' } } },
+            { properties: { id: false, note: { type: 'string' } } },
+          ],
+        },
+      },
+      schemas: {
+        CountAlias: { $ref: 'Count' },
+        Count: { type: 'integer' },
+        Note: { description: 'Unconstrained note' },
+        Rows: { items: { $ref: 'Settings' } },
+        Settings: { properties: {} },
+      },
+    };
+    const extensions = opel({ runtime });
+    const fields = (await complete('value.│', extensions))?.options ?? [];
+    expect(
+      Object.fromEntries(fields.map(({ label, detail }) => [label, detail]))
+    ).toEqual({
+      count: 'integer',
+      enabled: 'boolean',
+      label: 'string',
+      rate: 'number',
+      rows: 'array',
+      settings: 'object',
+      empty: 'null',
+      optionalCount: 'integer | null',
+      anyCount: 'unknown',
+      unspecified: 'unknown',
+      impossible: 'never',
+      retired: 'integer (Deprecated)',
+    });
+    expect((await complete('mixed.│', extensions))?.options).toMatchObject([
+      { label: 'id', detail: 'integer | string' },
+      { label: 'note', detail: 'unknown' },
+    ]);
+  });
+
+  it('resolves declared fields with pattern constraints across receiver alternatives', async () => {
+    const declared: OpelSchema = {
+      properties: { count: { type: 'number' } },
+      patternProperties: { '^count$': { type: 'integer' } },
+    };
+    const patterned: OpelSchema = {
+      required: ['count'],
+      patternProperties: { '^count$': { type: 'boolean' } },
+    };
+    const extensions = opel({
+      runtime: {
+        globals: {
+          value: declared,
+          mixed: { oneOf: [patterned, declared] },
+          reversed: { oneOf: [declared, patterned] },
+        },
+      },
+    });
+
+    expect((await complete('value.│', extensions))?.options).toMatchObject([
+      { label: 'count', detail: 'integer' },
+    ]);
+    for (const receiver of ['mixed', 'reversed']) {
+      expect(
+        (await complete(`${receiver}.│`, extensions))?.options
+      ).toMatchObject([{ label: 'count', detail: 'boolean | integer' }]);
+    }
+  });
+
+  it('suggests a shared field supported by typed additional properties', async () => {
+    const declared: OpelSchema = {
+      properties: { count: { type: 'integer' } },
+      required: ['count'],
+    };
+    const additional: OpelSchema = {
+      additionalProperties: { type: 'string' },
+      required: ['count'],
+    };
+    const extensions = opel({
+      runtime: {
+        globals: {
+          mixed: { oneOf: [declared, additional] },
+          reversed: { oneOf: [additional, declared] },
+          closed: { oneOf: [declared, { additionalProperties: false }] },
+        },
+      },
+    });
+
+    for (const receiver of ['mixed', 'reversed']) {
+      expect(
+        (await complete(`${receiver}.│`, extensions))?.options
+      ).toMatchObject([{ label: 'count', detail: 'integer | string' }]);
+    }
+    expect(await labels('closed.│', extensions)).toEqual([]);
+  });
+
+  it('keeps shared local references scoped to each named receiver', async () => {
+    const id = { $ref: '#/$defs/Field' };
+    const extensions = opel({
+      runtime: {
+        globals: { first: { $ref: 'Alpha' }, second: { $ref: 'Beta' } },
+        schemas: {
+          Alpha: { properties: { id }, $defs: { Field: { type: 'integer' } } },
+          Beta: { properties: { id }, $defs: { Field: { type: 'boolean' } } },
+        },
+      },
+    });
+
+    expect(
+      (await complete('val a = first.id; second.│', extensions))?.options
+    ).toMatchObject([{ label: 'id', detail: 'boolean' }]);
+    expect(
+      (await complete('val b = second.id; first.│', extensions))?.options
+    ).toMatchObject([{ label: 'id', detail: 'integer' }]);
+  });
+
+  it('keeps shared local references scoped to each embedded callable return', async () => {
+    const id = { $ref: '#/$defs/Field' };
+    const callable = (type: 'integer' | 'boolean'): OpelSchema => ({
+      callable: {
+        signatures: [
+          {
+            parameters: [],
+            returns: { properties: { id }, $defs: { Field: { type } } },
+          },
+        ],
+      },
+    });
+    const extensions = opel({
+      runtime: {
+        globals: {
+          holder: {
+            properties: {
+              first: callable('integer'),
+              second: callable('boolean'),
+            },
+            required: ['first', 'second'],
+          },
+        },
+      },
+    });
+
+    expect(
+      (
+        await complete(
+          'val a = (holder.first)().id; (holder.second)().│',
+          extensions
+        )
+      )?.options
+    ).toMatchObject([{ label: 'id', detail: 'boolean' }]);
+    expect(
+      (
+        await complete(
+          'val b = (holder.second)().id; (holder.first)().│',
+          extensions
+        )
+      )?.options
+    ).toMatchObject([{ label: 'id', detail: 'integer' }]);
+  });
+
+  it('keeps the result of a method shared across receiver types callable', async () => {
+    const make: OpelCallable = {
+      signatures: [
+        {
+          parameters: [],
+          returns: {
+            properties: {
+              callback: {
+                callable: {
+                  signatures: [
+                    {
+                      parameters: [{ schema: { type: 'string' } }],
+                      returns: { properties: { label: { type: 'string' } } },
+                    },
+                  ],
+                },
+              },
+            },
+            required: ['callback'],
+          },
+        },
+      ],
+    };
+    const runtime: OpelRuntime = {
+      globals: { value: { type: ['string', 'integer'] } },
+      methods: { string: { make }, integer: { make } },
+    };
+
+    expect(lint('(value.make().callback)(1)', { runtime })).toContainEqual(
+      expect.objectContaining({
+        severity: 'error',
+        message: expect.stringContaining("parameter of type 'string'"),
+      })
+    );
+    expect(
+      await labels("(value.make().callback)('valid').│", opel({ runtime }))
+    ).toEqual(['label']);
+  });
+
+  const vectorRuntime: OpelRuntime = {
+    globals: {
+      items: { type: 'array', items: { $ref: 'RotatedVector' } },
+      index: { type: 'integer' },
+    },
+    functions: {
+      vector: { signatures: [{ parameters: [], returns: { $ref: 'Vector' } }] },
+    },
+    schemas: {
+      Vector: { properties: { x: { type: 'number' } } },
+      RotatedVector: {
+        properties: { angle: { type: 'number' }, size: { type: 'number' } },
+        required: ['angle', 'size'],
+      },
+    },
+    methods: {
+      Vector: {
+        rotate: {
+          signatures: [
+            {
+              parameters: [{ schema: { type: 'number' } }],
+              returns: { $ref: 'RotatedVector' },
+            },
+          ],
+        },
+      },
+      RotatedVector: {
+        size: {
+          signatures: [{ parameters: [], returns: { type: 'number' } }],
+        },
+      },
+    },
+  };
+
+  it('shows the resolved base type of a named method return', async () => {
+    const options = (
+      await complete('vector().│', opel({ runtime: vectorRuntime }))
+    )?.options;
+    expect(options?.find(({ label }) => label === 'rotate')?.info).toBe(
+      'rotate(number): RotatedVector (object)'
+    );
+  });
+
+  it.each(['vector().rotate(1)', 'items[index]'])(
+    'completes fields and methods on the result of %s',
+    async (receiver) => {
+      const extensions = opel({ runtime: vectorRuntime });
+      const state = prepare(`${receiver}.si│`, extensions);
+      const result = await completeState(state, false);
+      expect(state.sliceDoc(result?.from ?? 0, state.selection.main.head)).toBe(
+        'si'
+      );
+      expect(
+        result?.options.map(({ label, type, detail }) => [label, type, detail])
+      ).toEqual([
+        ['angle', 'property', 'number'],
+        ['size', 'property', 'number'],
+        ['size', 'method', 'method'],
+      ]);
+      const field = await applyCompletion(state, 'size', 'property');
+      expect(field.doc.toString()).toBe(`${receiver}.size`);
+      expect(field.selection.main.head).toBe(field.doc.length);
+      expect(lint(field.doc.toString(), { runtime: vectorRuntime })).toEqual(
+        []
+      );
+
+      const method = await applyCompletion(state, 'size', 'method');
+      expect(method.doc.toString()).toBe(`${receiver}.size()`);
+      expect(method.selection.main.head).toBe(method.doc.length - 1);
+      const existing = await applyCompletion(
+        prepare(`${receiver}.si│Outline(1)`, extensions),
+        'size',
+        'method'
+      );
+      const caret = existing.selection.main.head;
+      expect(existing.sliceDoc(0, caret) + '│' + existing.sliceDoc(caret)).toBe(
+        `${receiver}.sizeOutline(│1)`
+      );
+    }
+  );
+
+  it.each([
+    ['property', 'items[index].size│Outline'],
+    ['method', 'items[index].sizeOutline(│)'],
+  ])('preserves the suffix when applying a %s name', async (type, expected) => {
+    const state = await applyCompletion(
+      prepare('items[index].si│Outline', opel({ runtime: vectorRuntime })),
+      'size',
+      type
+    );
+    const caret = state.selection.main.head;
+    expect(state.sliceDoc(0, caret) + '│' + state.sliceDoc(caret)).toBe(
+      expected
+    );
+  });
+
+  it('omits plain members that match the whole name under the caret', async () => {
+    const extensions = opel({ runtime: vectorRuntime });
+    expect(await labels('items[index].si│ze()', extensions)).toEqual(['angle']);
+  });
+
+  it('keeps name completions inside a method argument', async () => {
+    expect(
+      await labels(
+        'val degrees = 1; vector().rotate(deg│)',
+        opel({ runtime: vectorRuntime })
+      )
+    ).toContain('degrees');
+  });
+
+  it.each([
+    ['opel', opel({ runtime: vectorRuntime })],
+    ['opelExtensions', opelExtensions({ runtime: vectorRuntime })],
+  ] as const)(
+    'uses only the primary cursor in %s',
+    async (_name, extension) => {
+      const first = 'outer(vector().rotate(1).';
+      const doc = `${first}, items[index].)`;
+      const state = EditorState.create({
+        doc,
+        extensions: [EditorState.allowMultipleSelections.of(true), extension],
+      }).update({
+        selection: EditorSelection.create(
+          [
+            EditorSelection.cursor(first.length),
+            EditorSelection.cursor(doc.length - 1),
+          ],
+          1
+        ),
+      }).state;
+
+      expect(state.selection.ranges).toEqual([
+        EditorSelection.cursor(doc.length - 1),
+      ]);
+      const updated = await applyCompletion(state, 'angle');
+      expect(updated.doc.toString()).toBe(`${first}, items[index].angle)`);
+      expect(updated.selection.ranges).toEqual([
+        EditorSelection.cursor(updated.doc.length - 1),
+      ]);
+    }
+  );
+
+  it('applies a field without replacing the next branch token', async () => {
+    const state = await applyCompletion(
+      prepare(
+        'val item = sketch(1); if (item != null) item. │else null',
+        support
+      ),
+      'id'
+    );
+    expect(state.doc.toString()).toBe(
+      'val item = sketch(1); if (item != null) item. id else null'
+    );
+    expect(state.sliceDoc(state.selection.main.head)).toBe(' else null');
+    expect(lint(state.doc.toString(), { runtime: geometryRuntime })).toEqual(
+      []
+    );
+  });
+
+  it('applies quoted keys, preferring descriptions beside references', async () => {
+    const escapedKey = "a'b\\c";
+    const carriageKey = 'a\rb';
+    const runtime: OpelRuntime = {
+      globals: {
+        labels: {
+          properties: {
+            'x-axis': { $ref: '#/$defs/Text', description: 'Horizontal axis.' },
+            if: { $ref: '#/$defs/Text' },
+            [escapedKey]: { type: 'string' },
+            [carriageKey]: { type: 'string' },
+          },
+          required: ['x-axis', 'if', escapedKey, carriageKey],
+          $defs: { Text: { type: 'string', description: 'Referenced text.' } },
+        },
+      },
+    };
+    const extensions = opel({ runtime });
+    const lintSource = opelLinter({ runtime });
+    const options = (await complete('labels.│', extensions))?.options;
+    expect(options?.find(({ label }) => label === 'x-axis')?.info).toBe(
+      'Horizontal axis.'
+    );
+    expect(options?.find(({ label }) => label === 'if')?.info).toBe(
+      'Referenced text.'
+    );
+    for (const [input, label, expected] of [
+      ['labels.x│', 'x-axis', "labels['x-axis']"],
+      ['labels.i│f', 'if', "labels['if']"],
+      ['labels.│', escapedKey, "labels['a\\'b\\\\c']"],
+      ['labels.│', carriageKey, "labels['a\\\rb']"],
+    ]) {
+      const state = await applyCompletion(prepare(input, extensions), label);
+      expect(state.doc.toString()).toBe(expected);
+      expect(state.selection.main.head).toBe(state.doc.length);
+      expect(lintSource({ state } as EditorView)).toEqual([]);
+    }
+
+    const dotEnd = 'labels.'.length;
+    const state = EditorState.create({
+      doc: 'labels. old',
+      extensions: [extensions, EditorState.allowMultipleSelections.of(true)],
+      selection: EditorSelection.create(
+        [EditorSelection.cursor(dotEnd), EditorSelection.cursor(dotEnd + 1)],
+        1
+      ),
+    });
+    const selected = await applyCompletion(state, 'x-axis');
+    expect(selected.doc.toString()).toBe("labels['x-axis']");
+    expect(selected.selection.ranges).toEqual([
+      EditorSelection.cursor(selected.doc.length),
+    ]);
+  });
+
+  it('retains the nullable field warning after applying a shared field', async () => {
+    const state = await applyCompletion(prepare('sketch(1).│', support), 'id');
+    expect(state.doc.toString()).toBe('sketch(1).id');
+    expect(lint(state.doc.toString(), { runtime: geometryRuntime })).toEqual([
+      expect.objectContaining({
+        severity: 'warning',
+        message: expect.stringContaining('only defined for some variants'),
+      }),
+    ]);
+  });
+
+  const known = { properties: { id: { type: 'string' } } } as const;
+  it.each<[OpelSchema, string[]]>([
+    [{ type: 'null' }, []],
+    [true, []],
+    [false, []],
+    [{ oneOf: [known, true] }, []],
+    [{ anyOf: [false, known, { type: 'null' }] }, ['id']],
+    [{ ...known, type: ['object', 'null'] }, ['id']],
+    [{ ...known, type: ['object', 'string'] }, []],
+    [{ ...known, type: [] }, ['id']],
+    [{ patternProperties: { '^x': { type: 'string' } } }, []],
+    [{ additionalProperties: { type: 'string' } }, []],
+    [
+      { allOf: [known, { properties: { kind: { type: 'string' } } }] },
+      ['id', 'kind'],
+    ],
+  ])(
+    'takes field names from viable declared properties of %j',
+    async (schema, expected) => {
+      expect(
+        await labels(
+          'value.│',
+          opel({ runtime: { globals: { value: schema } } })
+        )
+      ).toEqual(expected);
+    }
+  );
+
+  it('uses named aliases and integer overrides, with primitive fallback', async () => {
+    const callable = (returns: OpelSchema) => ({
+      signatures: [{ parameters: [], returns }],
+    });
+    const runtime: OpelRuntime = {
+      globals: {
+        opaque: { $ref: 'OpaqueAlias' },
+        count: { $ref: 'CountAlias' },
+        amount: { type: 'integer' },
+      },
+      schemas: {
+        OpaqueAlias: { $ref: 'Opaque' },
+        Opaque: {},
+        CountAlias: { $ref: 'Count' },
+        Count: { type: 'integer' },
+      },
+      methods: {
+        Opaque: { reveal: callable({ type: 'string' }) },
+        CountAlias: { describe: callable({ const: 'alias' }) },
+        Count: {
+          describe: callable({ const: 'named' }),
+          namedOnly: callable(true),
+        },
+        integer: { describe: callable({ const: 'integer' }) },
+        number: {
+          describe: callable({ const: 'number' }),
+          round: callable({ type: 'integer' }),
+        },
+      },
+    };
+    const extensions = opel({ runtime });
+    expect(await labels('opaque.│', extensions)).toEqual(['reveal']);
+    const count = (await complete('count.│', extensions))?.options;
+    expect(count?.map(({ label }) => label)).toEqual([
+      'describe',
+      'namedOnly',
+      'round',
+    ]);
+    expect(count?.[0].info).toBe('describe(): "alias"');
+    const amount = (await complete('amount.│', extensions))?.options;
+    expect(amount?.map(({ label }) => label)).toEqual(['describe', 'round']);
+    expect(amount?.[0].info).toBe('describe(): "integer"');
+  });
+
+  it.each([
+    ['string', 'integer'],
+    ['integer', 'string'],
+  ] as const)(
+    'offers shared methods with the same signatures for %s and %s',
+    async (first, second) => {
+      const runtime: OpelRuntime = {
+        globals: { value: { type: [first, second] } },
+        methods: {
+          string: {
+            trim: {
+              signatures: [{ parameters: [], returns: { type: 'string' } }],
+            },
+            convert: {
+              signatures: [
+                {
+                  parameters: [{ schema: { type: 'string' } }],
+                  returns: { type: 'string' },
+                },
+              ],
+            },
+          },
+          number: {
+            convert: {
+              signatures: [
+                {
+                  parameters: [{ schema: { type: 'number' } }],
+                  returns: { type: 'number' },
+                  deprecated: 'Use round',
+                },
+              ],
+            },
+          },
+        },
+      };
+      const options = (await complete('value.│', opel({ runtime })))?.options;
+      expect(options?.map(({ label, info }) => [label, info])).toEqual([
+        [
+          'convert',
+          'convert(number): number (Deprecated: Use round)\nconvert(string): string',
+        ],
+      ]);
+      expect(lint("value.convert('text')", { runtime })).toEqual([
+        expect.objectContaining({
+          severity: 'warning',
+          message: expect.stringContaining('some receiver variants'),
+        }),
+      ]);
+    }
+  );
 });

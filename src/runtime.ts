@@ -1,5 +1,6 @@
 import { PRIMITIVE_METHOD_RECEIVERS } from './method-receivers';
 import type {
+  OpelCallable,
   OpelMethodReceiver,
   OpelPrimitiveMethodReceiver,
   OpelRuntime,
@@ -15,6 +16,14 @@ export interface RuntimeContext {
 }
 
 const PRESENTATION_KEYS = new Set(['title', 'description']);
+const SCHEMA_MAP_KEYS = [
+  'properties',
+  'patternProperties',
+  'definitions',
+  '$defs',
+] as const;
+const SCHEMA_CHILD_KEYS = ['items', 'additionalProperties'] as const;
+const SCHEMA_COMPOSITION_KEYS = ['oneOf', 'anyOf', 'allOf'] as const;
 const ISSUE_CODES = new Set([
   'invalid-runtime-entry',
   'duplicate-symbol',
@@ -263,12 +272,7 @@ function validateSchemaKeywords(
       );
     }
   }
-  for (const key of [
-    'properties',
-    'patternProperties',
-    'definitions',
-    '$defs',
-  ]) {
+  for (const key of SCHEMA_MAP_KEYS) {
     if (key in schema && !isRecord(schema[key])) {
       issues.push(
         issue('invalid-schema', `${path}/${key}`, `${key} must be an object`)
@@ -315,12 +319,7 @@ function validateSchemaChildren(
   expanding: Set<unknown>,
   isGlobalValue: boolean
 ): void {
-  for (const key of [
-    'properties',
-    'patternProperties',
-    'definitions',
-    '$defs',
-  ]) {
+  for (const key of SCHEMA_MAP_KEYS) {
     if (isRecord(schema[key])) {
       for (const [name, child] of Object.entries(schema[key])) {
         validateSchema(
@@ -335,7 +334,7 @@ function validateSchemaChildren(
       }
     }
   }
-  for (const key of ['items', 'additionalProperties']) {
+  for (const key of SCHEMA_CHILD_KEYS) {
     if (!(key in schema)) {
       continue;
     }
@@ -361,7 +360,7 @@ function validateSchemaChildren(
     );
   }
   // Composed schemas describe the same value as their parent schema.
-  for (const key of ['oneOf', 'anyOf', 'allOf']) {
+  for (const key of SCHEMA_COMPOSITION_KEYS) {
     if (key in schema && !Array.isArray(schema[key])) {
       issues.push(
         issue('invalid-schema', `${path}/${key}`, `${key} must be an array`)
@@ -466,6 +465,73 @@ function validateCallable(
       active
     );
   });
+}
+
+function cloneCallableSchemas(
+  callable: OpelCallable,
+  callables: WeakMap<OpelCallable, OpelCallable>
+): OpelCallable {
+  const cached = callables.get(callable);
+  if (cached) {
+    return cached;
+  }
+  // Dispatch uses callable identity, and a return can refer back to its callable.
+  const copy = { ...callable };
+  callables.set(callable, copy);
+  copy.signatures = callable.signatures.map((signature) => ({
+    ...signature,
+    parameters: signature.parameters.map((parameter) => ({
+      ...parameter,
+      schema: cloneSchemaDocument(parameter.schema, callables),
+    })),
+    returns: cloneSchemaDocument(signature.returns, callables),
+  }));
+  return copy;
+}
+
+function cloneSchemaDocument(
+  root: OpelSchema,
+  callables: WeakMap<OpelCallable, OpelCallable>
+): OpelSchema {
+  const schemas = new WeakMap<object, OpelSchema>();
+
+  function clone(schema: OpelSchema): OpelSchema {
+    if (typeof schema === 'boolean') {
+      return schema;
+    }
+    const cached = schemas.get(schema);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const copy = { ...schema };
+    schemas.set(schema, copy);
+    for (const key of SCHEMA_MAP_KEYS) {
+      const children = schema[key];
+      if (children) {
+        copy[key] = Object.fromEntries(
+          Object.entries(children).map(([name, child]) => [name, clone(child)])
+        );
+      }
+    }
+    for (const key of SCHEMA_CHILD_KEYS) {
+      const child = schema[key];
+      if (child !== undefined) {
+        copy[key] = clone(child);
+      }
+    }
+    for (const key of SCHEMA_COMPOSITION_KEYS) {
+      const children = schema[key];
+      if (children) {
+        copy[key] = children.map(clone);
+      }
+    }
+    if (schema.callable) {
+      copy.callable = cloneCallableSchemas(schema.callable, callables);
+    }
+    return copy;
+  }
+
+  return clone(root);
 }
 
 /**
@@ -609,9 +675,30 @@ export function createRuntimeContext(
   if (issues.length > 0) {
     onIssues?.(issues);
   }
-  return {
-    runtime: semanticErrors ? EMPTY_RUNTIME : freeze(runtime as OpelRuntime),
-  };
+  if (semanticErrors) {
+    return { runtime: EMPTY_RUNTIME };
+  }
+
+  // Each schema document has its own local references, even when inputs share objects.
+  const callableCopies = new WeakMap<OpelCallable, OpelCallable>();
+  for (const definitions of new Set([schemas, globals])) {
+    for (const name of Object.keys(definitions)) {
+      definitions[name] = cloneSchemaDocument(
+        definitions[name] as OpelSchema,
+        callableCopies
+      );
+    }
+  }
+  const methodGroups = Object.values(methods) as Record<string, unknown>[];
+  for (const callables of new Set([functions, ...methodGroups])) {
+    for (const name of Object.keys(callables)) {
+      callables[name] = cloneCallableSchemas(
+        callables[name] as OpelCallable,
+        callableCopies
+      );
+    }
+  }
+  return { runtime: freeze(runtime as OpelRuntime) };
 }
 
 export function isRuntimeSchema(schema: unknown): schema is OpelSchema {

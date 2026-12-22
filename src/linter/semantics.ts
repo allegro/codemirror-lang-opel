@@ -366,30 +366,27 @@ export function receiverMembersAt(
     return { fields: [], methods: [] };
   }
 
-  const propertiesByAlternative = alternatives.map(
-    ({ schema, root, type }) => ({
-      root,
-      properties:
-        (type === 'object' || type === 'unknown') && typeof schema !== 'boolean'
-          ? (schema.properties ?? {})
-          : {},
+  const objectsByAlternative = alternatives.map(({ schema, root, type }) => ({
+    root,
+    object:
+      type === 'object' || type === 'unknown' ? schemaObject(schema) : null,
+  }));
+  const fieldNames = new Set(
+    objectsByAlternative.flatMap(({ object }) => {
+      const properties = object?.properties;
+      return isRecord(properties) ? Object.keys(properties) : [];
     })
   );
-  const fields = Object.keys(propertiesByAlternative[0].properties)
-    .sort()
-    .flatMap((name) => {
-      const definitions = propertiesByAlternative.map(({ properties, root }) =>
-        Object.prototype.hasOwnProperty.call(properties, name)
-          ? {
-              schema: properties[name],
-              root: schemaRootFor(properties[name], root),
-            }
-          : undefined
-      );
-      return definitions.every((field) => field !== undefined)
-        ? [{ name, definitions }]
-        : [];
-    });
+  const fields = [...fieldNames].sort().flatMap((name) => {
+    const definitions = objectsByAlternative.map(({ object, root }) =>
+      object
+        ? resolveExplicitProperty(object, name, root, ctx.runtime)
+        : undefined
+    );
+    return definitions.every((field) => field !== undefined)
+      ? [{ name, definitions }]
+      : [];
+  });
 
   const methodNames = new Set(
     first.receivers.flatMap((receiver) =>
@@ -2636,22 +2633,19 @@ export function completionBaseType(
 ): string {
   const values = 'schema' in value ? [value] : value;
   const types = new Set<string>();
-  for (const { schema, root = schema, mayReadNull } of values) {
-    const resolved = getSchemaTypes(schema, root, runtime);
-    if (resolved.length === 0) {
+  for (const alternative of values) {
+    const { types: resolved, hasUnknown } = valueTypeAlternatives(
+      alternative,
+      runtime
+    );
+    if (hasUnknown) {
       return 'unknown';
     }
     for (const type of resolved) {
       types.add(type);
     }
-    if (mayReadNull) {
-      types.add('null');
-    }
   }
-  if (types.size > 1) {
-    types.delete('never');
-  }
-  return [...types].sort().join(' | ') || 'unknown';
+  return [...types].sort().join(' | ') || (values.length ? 'never' : 'unknown');
 }
 
 // Show inline compositions without expanding intersections.
@@ -3553,6 +3547,43 @@ function analyzeMethodCall(
   };
 }
 
+export type ResolvedProperty = SchemaResolution & {
+  declaration?: SchemaResolution;
+};
+
+function resolveExplicitProperty(
+  object: Record<string, unknown>,
+  name: string,
+  root: OpelSchema,
+  runtime: OpelRuntime
+): ResolvedProperty | undefined {
+  const properties = object.properties;
+  const declared =
+    isRecord(properties) &&
+    Object.prototype.hasOwnProperty.call(properties, name)
+      ? (properties[name] as OpelSchema)
+      : undefined;
+  const schemas = [
+    ...(declared === undefined ? [] : [declared]),
+    ...matchingPatternProperties(object, name),
+  ];
+  if (schemas.length === 0) {
+    return undefined;
+  }
+  const schema =
+    schemas.length === 1
+      ? schemas[0]
+      : combineSchemaValues(schemas, root, runtime);
+  return {
+    schema,
+    root: schemaRootFor(schema, root),
+    declaration:
+      declared === undefined
+        ? undefined
+        : { schema: declared, root: schemaRootFor(declared, root) },
+  };
+}
+
 // Distinguish explicit property support from permissive inference fallbacks.
 function resolvePropertyAccess(
   receiver: Value,
@@ -3623,32 +3654,28 @@ function resolvePropertyAccess(
     ) {
       mayReadNull = true;
     }
-    const properties = isRecord(object.properties) ? object.properties : {};
-    const hasProperty = Object.prototype.hasOwnProperty.call(properties, name);
-    const propertySchemas = [
-      ...(hasProperty ? [properties[name] as OpelSchema] : []),
-      ...matchingPatternProperties(object, name),
-    ];
-    if (propertySchemas.length > 0) {
+    const property = resolveExplicitProperty(
+      object,
+      name,
+      resolution.root,
+      ctx.runtime
+    );
+    if (property) {
       hasExplicitSupport = true;
-      const schema =
-        propertySchemas.length === 1
-          ? propertySchemas[0]
-          : combineSchemaValues(propertySchemas, resolution.root, ctx.runtime);
-      const propertyRoot = schemaRootFor(schema, resolution.root);
+      const { schema, root, declaration } = property;
       const callable = schemaObject(schema)?.callable as
         | OpelCallable
         | undefined;
       supports.push({
         schema,
-        root: propertyRoot,
+        root,
         ...(callable ? { callable } : {}),
       });
-      if (node && hasProperty) {
+      if (node && declaration) {
         addDeprecation(
           ctx,
           node,
-          schemaObject(properties[name] as OpelSchema)?.deprecated as
+          schemaObject(declaration.schema)?.deprecated as
             | boolean
             | string
             | undefined

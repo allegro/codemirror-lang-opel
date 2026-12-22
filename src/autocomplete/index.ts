@@ -1,7 +1,7 @@
 import { syntaxTree } from '@codemirror/language';
 import { pickedCompletion } from '@codemirror/autocomplete';
-import { EditorSelection, Text } from '@codemirror/state';
-import type { EditorState } from '@codemirror/state';
+import { Text } from '@codemirror/state';
+import type { ChangeSpec, EditorState } from '@codemirror/state';
 import type { EditorView } from '@codemirror/view';
 import type { SyntaxNode, Tree } from '@lezer/common';
 import type {
@@ -15,11 +15,11 @@ import {
   receiverMembersAt,
   visibleBindingsAt,
 } from '../linter/semantics';
+import type { ResolvedProperty } from '../linter/semantics';
 import {
   resolveSchemaReference,
   withIsolatedSchemaRoots,
 } from '../linter/schema';
-import type { SchemaResolution } from '../linter/schema';
 import type { RuntimeContext } from '../runtime';
 import { OPEL_KEYWORD_COMPLETIONS } from '../syntax/constants';
 import { OPEL_NODE_NAMES as NODE } from '../syntax/nodes';
@@ -209,13 +209,14 @@ function globalCompletion(
 
 function fieldCompletion(
   name: string,
-  definitions: SchemaResolution[],
+  definitions: ResolvedProperty[],
   runtime: OpelRuntime
 ): Completion {
   const baseType = completionBaseType(definitions, runtime);
-  const details = definitions.map(({ schema, root }) =>
-    schemaDetails(schema, root, runtime)
-  );
+  const details = definitions.map((definition) => {
+    const { schema, root } = definition.declaration ?? definition;
+    return schemaDetails(schema, root, runtime);
+  });
   const descriptions = new Set(
     details.map(({ description }) => description).filter(Boolean)
   );
@@ -347,69 +348,50 @@ function insertCompletion(
   const tree = syntaxTree(state);
   const source = state.doc.toString();
   const { main } = state.selection;
-  const prefix = state.sliceDoc(from, to);
+  const end = to === main.from ? main.to : to;
   const { label, type } = completion;
   const field = type === 'property';
-  const bracket = field && !canUseDot(label);
-  const fieldText = bracket
-    ? `['${label.replace(/[\\'\r\n]/g, '\\$&')}']`
-    : label;
-  const changes = state.changeByRange((range) => {
-    const start = range.from + from - main.from;
-    const end = to === main.from ? range.to : range.from + to - main.from;
-    if (
-      range !== main &&
-      (start < 0 ||
-        end > state.doc.length ||
-        state.sliceDoc(start, start + prefix.length) !== prefix)
-    ) {
-      return { range };
-    }
+  const member = field || type === 'method';
+  const dot = member ? memberDot(tree, dotBefore(state, from)) : undefined;
+  if (member && (!dot || insideString(source, dot.from))) {
+    return;
+  }
 
-    let suffixLength: number;
-    if (field || type === 'method') {
-      const dot = memberDot(tree, dotBefore(state, start));
-      if (!dot || insideString(source, dot.from)) {
-        return { range };
-      }
-      suffixLength = memberSuffix(source, dot, end).length;
-      if (field) {
-        const insertFrom = bracket ? dot.from : start;
-        const replaceEnd = bracket ? end + suffixLength : end;
-        const separator =
-          !bracket && suffixLength === 0 && /[\w$]/.test(source.charAt(end))
-            ? ' '
-            : '';
-        // Keep escaped carriage returns in quoted keys as literal characters.
-        const insert = Text.of((fieldText + separator).split('\n'));
-        return {
-          changes: { from: insertFrom, to: replaceEnd, insert },
-          range: EditorSelection.cursor(
-            insertFrom + insert.length - separator.length
-          ),
-        };
-      }
-    } else {
-      suffixLength = /^[\w$]+/.exec(source.slice(end))?.[0].length ?? 0;
-    }
+  const suffixLength = dot
+    ? memberSuffix(source, dot, end).length
+    : (/^[\w$]+/.exec(source.slice(end))?.[0].length ?? 0);
+  let changes: ChangeSpec;
+  let anchor: number;
+  if (field && dot) {
+    const bracket = !canUseDot(label);
+    const fieldText = bracket
+      ? `['${label.replace(/[\\'\r\n]/g, '\\$&')}']`
+      : label;
+    const insertFrom = bracket ? dot.from : from;
+    const replaceEnd = bracket ? end + suffixLength : end;
+    const separator =
+      !bracket && suffixLength === 0 && /[\w$]/.test(source.charAt(end))
+        ? ' '
+        : '';
+    // Keep escaped carriage returns in quoted keys as literal characters.
+    const insert = Text.of((fieldText + separator).split('\n'));
+    changes = { from: insertFrom, to: replaceEnd, insert };
+    anchor = insertFrom + insert.length - separator.length;
+  } else {
     const nameEnd = end + suffixLength;
     const opening = /^\s*\(/.exec(source.slice(nameEnd))?.[0];
     const call = canInsertCall(source, tree, end);
-    const changes = [{ from: start, to: end, insert: label }];
+    const edits = [{ from, to: end, insert: label }];
     if (call && !opening) {
-      changes.push({ from: nameEnd, to: nameEnd, insert: '()' });
+      edits.push({ from: nameEnd, to: nameEnd, insert: '()' });
     }
-    return {
-      changes,
-      range: EditorSelection.cursor(
-        start +
-          label.length +
-          (call ? suffixLength + (opening?.length ?? 1) : 0)
-      ),
-    };
-  });
+    changes = edits;
+    anchor =
+      from + label.length + (call ? suffixLength + (opening?.length ?? 1) : 0);
+  }
   view.dispatch({
-    ...changes,
+    changes,
+    selection: { anchor },
     annotations: pickedCompletion.of(completion),
     scrollIntoView: true,
     userEvent: 'input.complete',

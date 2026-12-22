@@ -727,6 +727,7 @@ describe('runtime member completions', () => {
             settings: { $ref: 'Settings' },
             empty: { type: 'null' },
             optionalCount: { anyOf: [{ $ref: 'Count' }, { type: 'null' }] },
+            anyCount: { anyOf: [{ $ref: 'Count' }, { $ref: 'Note' }] },
             unspecified: true,
             impossible: false,
             retired: { type: 'integer', deprecated: 'Use count' },
@@ -762,6 +763,7 @@ describe('runtime member completions', () => {
       settings: 'object',
       empty: 'null',
       optionalCount: 'integer | null',
+      anyCount: 'unknown',
       unspecified: 'unknown',
       impossible: 'never',
       retired: 'integer (Deprecated)',
@@ -770,6 +772,55 @@ describe('runtime member completions', () => {
       { label: 'id', detail: 'integer | string' },
       { label: 'note', detail: 'unknown' },
     ]);
+  });
+
+  it('resolves declared fields with pattern constraints across receiver alternatives', async () => {
+    const declared: OpelSchema = {
+      properties: { count: { type: 'number' } },
+      patternProperties: { '^count$': { type: 'integer' } },
+    };
+    const patterned: OpelSchema = {
+      required: ['count'],
+      patternProperties: { '^count$': { type: 'boolean' } },
+    };
+    const extensions = opel({
+      runtime: {
+        globals: {
+          value: declared,
+          mixed: { oneOf: [patterned, declared] },
+          reversed: { oneOf: [declared, patterned] },
+        },
+      },
+    });
+
+    expect((await complete('value.│', extensions))?.options).toMatchObject([
+      { label: 'count', detail: 'integer' },
+    ]);
+    for (const receiver of ['mixed', 'reversed']) {
+      expect(
+        (await complete(`${receiver}.│`, extensions))?.options
+      ).toMatchObject([{ label: 'count', detail: 'boolean | integer' }]);
+    }
+  });
+
+  it('keeps shared local references scoped to each named receiver', async () => {
+    const id = { $ref: '#/$defs/Field' };
+    const extensions = opel({
+      runtime: {
+        globals: { first: { $ref: 'Alpha' }, second: { $ref: 'Beta' } },
+        schemas: {
+          Alpha: { properties: { id }, $defs: { Field: { type: 'integer' } } },
+          Beta: { properties: { id }, $defs: { Field: { type: 'boolean' } } },
+        },
+      },
+    });
+
+    expect(
+      (await complete('val a = first.id; second.│', extensions))?.options
+    ).toMatchObject([{ label: 'id', detail: 'boolean' }]);
+    expect(
+      (await complete('val b = second.id; first.│', extensions))?.options
+    ).toMatchObject([{ label: 'id', detail: 'integer' }]);
   });
 
   const vectorRuntime: OpelRuntime = {
@@ -882,27 +933,37 @@ describe('runtime member completions', () => {
     ).toContain('degrees');
   });
 
-  it('only edits cursors at a member access', async () => {
-    const first = 'outer(vector().rotate(1).';
-    const doc = `${first}, other)`;
-    const state = EditorState.create({
-      doc,
-      selection: EditorSelection.create([
-        EditorSelection.cursor(first.length),
+  it.each([
+    ['opel', opel({ runtime: vectorRuntime })],
+    ['opelExtensions', opelExtensions({ runtime: vectorRuntime })],
+  ] as const)(
+    'uses only the primary cursor in %s',
+    async (_name, extension) => {
+      const first = 'outer(vector().rotate(1).';
+      const doc = `${first}, items[index].)`;
+      const state = EditorState.create({
+        doc,
+        extensions: [EditorState.allowMultipleSelections.of(true), extension],
+      }).update({
+        selection: EditorSelection.create(
+          [
+            EditorSelection.cursor(first.length),
+            EditorSelection.cursor(doc.length - 1),
+          ],
+          1
+        ),
+      }).state;
+
+      expect(state.selection.ranges).toEqual([
         EditorSelection.cursor(doc.length - 1),
-      ]),
-      extensions: [
-        opel({ runtime: vectorRuntime }),
-        EditorState.allowMultipleSelections.of(true),
-      ],
-    });
-    const updated = await applyCompletion(state, 'angle');
-    expect(updated.doc.toString()).toBe(`${first}angle, other)`);
-    expect(updated.selection.ranges.map(({ head }) => head)).toEqual([
-      first.length + 'angle'.length,
-      updated.doc.length - 1,
-    ]);
-  });
+      ]);
+      const updated = await applyCompletion(state, 'angle');
+      expect(updated.doc.toString()).toBe(`${first}, items[index].angle)`);
+      expect(updated.selection.ranges).toEqual([
+        EditorSelection.cursor(updated.doc.length - 1),
+      ]);
+    }
+  );
 
   it('applies a field without replacing the next branch token', async () => {
     const state = await applyCompletion(
@@ -958,6 +1019,21 @@ describe('runtime member completions', () => {
       expect(state.selection.main.head).toBe(state.doc.length);
       expect(lintSource({ state } as EditorView)).toEqual([]);
     }
+
+    const dotEnd = 'labels.'.length;
+    const state = EditorState.create({
+      doc: 'labels. old',
+      extensions: [extensions, EditorState.allowMultipleSelections.of(true)],
+      selection: EditorSelection.create(
+        [EditorSelection.cursor(dotEnd), EditorSelection.cursor(dotEnd + 1)],
+        1
+      ),
+    });
+    const selected = await applyCompletion(state, 'x-axis');
+    expect(selected.doc.toString()).toBe("labels['x-axis']");
+    expect(selected.selection.ranges).toEqual([
+      EditorSelection.cursor(selected.doc.length),
+    ]);
   });
 
   it('retains the nullable field warning after applying a shared field', async () => {

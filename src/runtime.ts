@@ -1,5 +1,6 @@
 import { PRIMITIVE_METHOD_RECEIVERS } from './method-receivers';
 import type {
+  OpelCallable,
   OpelMethodReceiver,
   OpelPrimitiveMethodReceiver,
   OpelRuntime,
@@ -468,6 +469,20 @@ function validateCallable(
   });
 }
 
+function cloneCallableSchemas(callable: OpelCallable): OpelCallable {
+  return {
+    ...callable,
+    signatures: callable.signatures.map((signature) => ({
+      ...signature,
+      parameters: signature.parameters.map((parameter) => ({
+        ...parameter,
+        schema: structuredClone(parameter.schema),
+      })),
+      returns: structuredClone(signature.returns),
+    })),
+  };
+}
+
 /**
  * Clones and validates caller metadata before exposing an immutable runtime snapshot.
  * Only `undefined` means no runtime; every other root must be cloneable and object-shaped.
@@ -609,9 +624,23 @@ export function createRuntimeContext(
   if (issues.length > 0) {
     onIssues?.(issues);
   }
-  return {
-    runtime: semanticErrors ? EMPTY_RUNTIME : freeze(runtime as OpelRuntime),
-  };
+  if (semanticErrors) {
+    return { runtime: EMPTY_RUNTIME };
+  }
+
+  // Each schema document has its own local references, even when inputs share objects.
+  for (const definitions of [schemas, globals]) {
+    for (const name of Object.keys(definitions)) {
+      definitions[name] = structuredClone(definitions[name]);
+    }
+  }
+  const methodGroups = Object.values(methods) as Record<string, unknown>[];
+  for (const callables of [functions, ...methodGroups]) {
+    for (const name of Object.keys(callables)) {
+      callables[name] = cloneCallableSchemas(callables[name] as OpelCallable);
+    }
+  }
+  return { runtime: freeze(runtime as OpelRuntime) };
 }
 
 export function isRuntimeSchema(schema: unknown): schema is OpelSchema {

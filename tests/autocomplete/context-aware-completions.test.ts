@@ -5,7 +5,7 @@ import { CompletionContext } from '@codemirror/autocomplete';
 import type { CompletionSource } from '@codemirror/autocomplete';
 import type { EditorView } from '@codemirror/view';
 import { opel, opelExtensions, opelLanguage, opelLinter } from '../../src';
-import type { OpelRuntime, OpelSchema } from '../../src';
+import type { OpelCallable, OpelRuntime, OpelSchema } from '../../src';
 import { createOpelLanguageSupport } from '../../src/language';
 import { createOpelLintSource } from '../../src/linter';
 import { createRuntimeContext } from '../../src/runtime';
@@ -803,6 +803,33 @@ describe('runtime member completions', () => {
     }
   });
 
+  it('suggests a shared field supported by typed additional properties', async () => {
+    const declared: OpelSchema = {
+      properties: { count: { type: 'integer' } },
+      required: ['count'],
+    };
+    const additional: OpelSchema = {
+      additionalProperties: { type: 'string' },
+      required: ['count'],
+    };
+    const extensions = opel({
+      runtime: {
+        globals: {
+          mixed: { oneOf: [declared, additional] },
+          reversed: { oneOf: [additional, declared] },
+          closed: { oneOf: [declared, { additionalProperties: false }] },
+        },
+      },
+    });
+
+    for (const receiver of ['mixed', 'reversed']) {
+      expect(
+        (await complete(`${receiver}.│`, extensions))?.options
+      ).toMatchObject([{ label: 'count', detail: 'integer | string' }]);
+    }
+    expect(await labels('closed.│', extensions)).toEqual([]);
+  });
+
   it('keeps shared local references scoped to each named receiver', async () => {
     const id = { $ref: '#/$defs/Field' };
     const extensions = opel({
@@ -821,6 +848,89 @@ describe('runtime member completions', () => {
     expect(
       (await complete('val b = second.id; first.│', extensions))?.options
     ).toMatchObject([{ label: 'id', detail: 'integer' }]);
+  });
+
+  it('keeps shared local references scoped to each embedded callable return', async () => {
+    const id = { $ref: '#/$defs/Field' };
+    const callable = (type: 'integer' | 'boolean'): OpelSchema => ({
+      callable: {
+        signatures: [
+          {
+            parameters: [],
+            returns: { properties: { id }, $defs: { Field: { type } } },
+          },
+        ],
+      },
+    });
+    const extensions = opel({
+      runtime: {
+        globals: {
+          holder: {
+            properties: {
+              first: callable('integer'),
+              second: callable('boolean'),
+            },
+            required: ['first', 'second'],
+          },
+        },
+      },
+    });
+
+    expect(
+      (
+        await complete(
+          'val a = (holder.first)().id; (holder.second)().│',
+          extensions
+        )
+      )?.options
+    ).toMatchObject([{ label: 'id', detail: 'boolean' }]);
+    expect(
+      (
+        await complete(
+          'val b = (holder.second)().id; (holder.first)().│',
+          extensions
+        )
+      )?.options
+    ).toMatchObject([{ label: 'id', detail: 'integer' }]);
+  });
+
+  it('keeps the result of a method shared across receiver types callable', async () => {
+    const make: OpelCallable = {
+      signatures: [
+        {
+          parameters: [],
+          returns: {
+            properties: {
+              callback: {
+                callable: {
+                  signatures: [
+                    {
+                      parameters: [{ schema: { type: 'string' } }],
+                      returns: { properties: { label: { type: 'string' } } },
+                    },
+                  ],
+                },
+              },
+            },
+            required: ['callback'],
+          },
+        },
+      ],
+    };
+    const runtime: OpelRuntime = {
+      globals: { value: { type: ['string', 'integer'] } },
+      methods: { string: { make }, integer: { make } },
+    };
+
+    expect(lint('(value.make().callback)(1)', { runtime })).toContainEqual(
+      expect.objectContaining({
+        severity: 'error',
+        message: expect.stringContaining("parameter of type 'string'"),
+      })
+    );
+    expect(
+      await labels("(value.make().callback)('valid').│", opel({ runtime }))
+    ).toEqual(['label']);
   });
 
   const vectorRuntime: OpelRuntime = {

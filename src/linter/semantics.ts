@@ -378,11 +378,19 @@ export function receiverMembersAt(
     })
   );
   const fields = [...fieldNames].sort().flatMap((name) => {
-    const definitions = objectsByAlternative.map(({ object, root }) =>
-      object
-        ? resolveExplicitProperty(object, name, root, ctx.runtime)
-        : undefined
-    );
+    const definitions = objectsByAlternative.map(({ object, root }) => {
+      if (!object) {
+        return undefined;
+      }
+      const property = resolveExplicitProperty(object, name, root, ctx.runtime);
+      if (property) {
+        return property;
+      }
+      const schema = schemaForAdditionalProperty(object, name);
+      return schema === undefined || schema === false
+        ? undefined
+        : { schema, root: schemaRootFor(schema, root) };
+    });
     return definitions.every((field) => field !== undefined)
       ? [{ name, definitions }]
       : [];

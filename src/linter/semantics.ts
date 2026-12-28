@@ -374,7 +374,13 @@ export function receiverMembersAt(
   const fieldNames = new Set(
     objectsByAlternative.flatMap(({ object }) => {
       const properties = object?.properties;
-      return isRecord(properties) ? Object.keys(properties) : [];
+      const required = object?.required;
+      return [
+        ...(isRecord(properties) ? Object.keys(properties) : []),
+        ...(Array.isArray(required)
+          ? required.filter((name) => typeof name === 'string')
+          : []),
+      ];
     })
   );
   const fields = [...fieldNames].sort().flatMap((name) => {
@@ -382,14 +388,10 @@ export function receiverMembersAt(
       if (!object) {
         return undefined;
       }
-      const property = resolveExplicitProperty(object, name, root, ctx.runtime);
-      if (property) {
-        return property;
-      }
-      const schema = schemaForAdditionalProperty(object, name);
-      return schema === undefined || schema === false
-        ? undefined
-        : { schema, root: schemaRootFor(schema, root) };
+      const property =
+        resolveExplicitProperty(object, name, root, ctx.runtime) ??
+        resolveAdditionalProperty(object, name, root, ctx);
+      return property || undefined;
     });
     return definitions.every((field) => field !== undefined)
       ? [{ name, definitions }]
@@ -3592,6 +3594,24 @@ function resolveExplicitProperty(
   };
 }
 
+function resolveAdditionalProperty(
+  object: Record<string, unknown>,
+  name: string,
+  root: OpelSchema,
+  ctx: SemanticContext
+): SchemaResolution | false | undefined {
+  const required =
+    Array.isArray(object.required) && object.required.includes(name);
+  const schema =
+    schemaForAdditionalProperty(object, name) ??
+    (required ? ANY_VALUE_SCHEMA : undefined);
+  if (schema === undefined || schema === false) {
+    return schema;
+  }
+  const property = { schema, root: schemaRootFor(schema, root) };
+  return isImpossibleValue(property, ctx) ? false : property;
+}
+
 // Distinguish explicit property support from permissive inference fallbacks.
 function resolvePropertyAccess(
   receiver: Value,
@@ -3691,12 +3711,17 @@ function resolvePropertyAccess(
       }
       continue;
     }
-    const additionalSchema = schemaForAdditionalProperty(object, name);
-    if (additionalSchema === false) {
+    const additional = resolveAdditionalProperty(
+      object,
+      name,
+      resolution.root,
+      ctx
+    );
+    if (additional === false) {
       unsupported++;
       continue;
     }
-    if (additionalSchema !== undefined) {
+    if (additional) {
       hasExplicitSupport = true;
     } else if (
       isRecord(object.properties) ||
@@ -3704,8 +3729,9 @@ function resolvePropertyAccess(
     ) {
       unsupported++;
     }
-    const schema = additionalSchema ?? ANY_VALUE_SCHEMA;
-    supports.push({ schema, root: schemaRootFor(schema, resolution.root) });
+    supports.push(
+      additional ?? { schema: ANY_VALUE_SCHEMA, root: resolution.root }
+    );
   }
   let error = false;
   if (

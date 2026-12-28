@@ -817,18 +817,67 @@ describe('runtime member completions', () => {
         globals: {
           mixed: { oneOf: [declared, additional] },
           reversed: { oneOf: [additional, declared] },
+          requiredOnly: {
+            oneOf: [
+              additional,
+              {
+                required: ['count'],
+                additionalProperties: { type: 'integer' },
+              },
+            ],
+          },
+          untyped: { required: ['count'] },
           closed: { oneOf: [declared, { additionalProperties: false }] },
         },
       },
     });
 
-    for (const receiver of ['mixed', 'reversed']) {
+    for (const receiver of ['mixed', 'reversed', 'requiredOnly']) {
       expect(
         (await complete(`${receiver}.│`, extensions))?.options
       ).toMatchObject([{ label: 'count', detail: 'integer | string' }]);
     }
+    expect((await complete('untyped.│', extensions))?.options).toMatchObject([
+      { label: 'count', detail: 'unknown' },
+    ]);
     expect(await labels('closed.│', extensions)).toEqual([]);
   });
+
+  it.each<[string, OpelSchema]>([
+    ['a named reference', { $ref: 'Forbidden' }],
+    ['a local reference', { $ref: '#/$defs/Forbidden' }],
+    [
+      'an impossible intersection',
+      { allOf: [{ type: 'integer' }, { type: 'string' }] },
+    ],
+  ])(
+    'omits fields forbidden by %s on additional properties',
+    async (_name, additionalProperties) => {
+      const runtime: OpelRuntime = {
+        globals: {
+          value: {
+            oneOf: [
+              {
+                properties: { count: { type: 'integer' } },
+                required: ['count'],
+              },
+              { additionalProperties },
+            ],
+            $defs: { Forbidden: false },
+          },
+        },
+        schemas: { Forbidden: false },
+      };
+
+      expect(await labels('value.│', opel({ runtime }))).toEqual([]);
+      expect(lint('value.count', { runtime })).toContainEqual(
+        expect.objectContaining({
+          severity: 'warning',
+          message: expect.stringContaining('only defined for some variants'),
+        })
+      );
+    }
+  );
 
   it('keeps shared local references scoped to each named receiver', async () => {
     const id = { $ref: '#/$defs/Field' };
@@ -894,44 +943,52 @@ describe('runtime member completions', () => {
     ).toMatchObject([{ label: 'id', detail: 'integer' }]);
   });
 
-  it('keeps the result of a method shared across receiver types callable', async () => {
-    const make: OpelCallable = {
-      signatures: [
-        {
-          parameters: [],
-          returns: {
-            properties: {
-              callback: {
-                callable: {
-                  signatures: [
-                    {
-                      parameters: [{ schema: { type: 'string' } }],
-                      returns: { properties: { label: { type: 'string' } } },
-                    },
-                  ],
+  it.each(['a registration', 'a return schema'] as const)(
+    'keeps a callback callable when methods share %s',
+    async (shared) => {
+      const returns: OpelSchema = {
+        properties: {
+          callback: {
+            callable: {
+              signatures: [
+                {
+                  parameters: [{ schema: { type: 'string' } }],
+                  returns: { properties: { label: { type: 'string' } } },
                 },
-              },
+              ],
             },
-            required: ['callback'],
           },
         },
-      ],
-    };
-    const runtime: OpelRuntime = {
-      globals: { value: { type: ['string', 'integer'] } },
-      methods: { string: { make }, integer: { make } },
-    };
+        required: ['callback'],
+      };
+      const make: OpelCallable = { signatures: [{ parameters: [], returns }] };
+      const integerMake: OpelCallable =
+        shared === 'a registration'
+          ? make
+          : {
+              signatures: [
+                {
+                  parameters: [{ schema: { type: 'integer' }, optional: true }],
+                  returns,
+                },
+              ],
+            };
+      const runtime: OpelRuntime = {
+        globals: { value: { type: ['string', 'integer'] } },
+        methods: { string: { make }, integer: { make: integerMake } },
+      };
 
-    expect(lint('(value.make().callback)(1)', { runtime })).toContainEqual(
-      expect.objectContaining({
-        severity: 'error',
-        message: expect.stringContaining("parameter of type 'string'"),
-      })
-    );
-    expect(
-      await labels("(value.make().callback)('valid').│", opel({ runtime }))
-    ).toEqual(['label']);
-  });
+      expect(lint('(value.make().callback)(1)', { runtime })).toContainEqual(
+        expect.objectContaining({
+          severity: 'error',
+          message: expect.stringContaining("parameter of type 'string'"),
+        })
+      );
+      expect(
+        await labels("(value.make().callback)('valid').│", opel({ runtime }))
+      ).toEqual(['label']);
+    }
+  );
 
   const vectorRuntime: OpelRuntime = {
     globals: {

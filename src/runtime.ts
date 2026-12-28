@@ -467,32 +467,46 @@ function validateCallable(
   });
 }
 
+type RuntimeCopies = {
+  callables: WeakMap<OpelCallable, OpelCallable>;
+  documents: WeakMap<object, OpelSchema>;
+};
+
 function cloneCallableSchemas(
   callable: OpelCallable,
-  callables: WeakMap<OpelCallable, OpelCallable>
+  copies: RuntimeCopies
 ): OpelCallable {
-  const cached = callables.get(callable);
+  const cached = copies.callables.get(callable);
   if (cached) {
     return cached;
   }
   // Dispatch uses callable identity, and a return can refer back to its callable.
   const copy = { ...callable };
-  callables.set(callable, copy);
+  copies.callables.set(callable, copy);
   copy.signatures = callable.signatures.map((signature) => ({
     ...signature,
     parameters: signature.parameters.map((parameter) => ({
       ...parameter,
-      schema: cloneSchemaDocument(parameter.schema, callables),
+      schema: cloneSchemaDocument(parameter.schema, copies),
     })),
-    returns: cloneSchemaDocument(signature.returns, callables),
+    returns: cloneSchemaDocument(signature.returns, copies),
   }));
   return copy;
 }
 
 function cloneSchemaDocument(
   root: OpelSchema,
-  callables: WeakMap<OpelCallable, OpelCallable>
+  copies: RuntimeCopies
 ): OpelSchema {
+  if (typeof root === 'boolean') {
+    return root;
+  }
+  const cached = copies.documents.get(root);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  // A shared child can resolve local references differently under each root.
   const schemas = new WeakMap<object, OpelSchema>();
 
   function clone(schema: OpelSchema): OpelSchema {
@@ -505,6 +519,9 @@ function cloneSchemaDocument(
     }
     const copy = { ...schema };
     schemas.set(schema, copy);
+    if (schema === root) {
+      copies.documents.set(root, copy);
+    }
     for (const key of SCHEMA_MAP_KEYS) {
       const children = schema[key];
       if (children) {
@@ -526,7 +543,7 @@ function cloneSchemaDocument(
       }
     }
     if (schema.callable) {
-      copy.callable = cloneCallableSchemas(schema.callable, callables);
+      copy.callable = cloneCallableSchemas(schema.callable, copies);
     }
     return copy;
   }
@@ -679,13 +696,15 @@ export function createRuntimeContext(
     return { runtime: EMPTY_RUNTIME };
   }
 
-  // Each schema document has its own local references, even when inputs share objects.
-  const callableCopies = new WeakMap<OpelCallable, OpelCallable>();
+  const copies: RuntimeCopies = {
+    callables: new WeakMap(),
+    documents: new WeakMap(),
+  };
   for (const definitions of new Set([schemas, globals])) {
     for (const name of Object.keys(definitions)) {
       definitions[name] = cloneSchemaDocument(
         definitions[name] as OpelSchema,
-        callableCopies
+        copies
       );
     }
   }
@@ -694,7 +713,7 @@ export function createRuntimeContext(
     for (const name of Object.keys(callables)) {
       callables[name] = cloneCallableSchemas(
         callables[name] as OpelCallable,
-        callableCopies
+        copies
       );
     }
   }

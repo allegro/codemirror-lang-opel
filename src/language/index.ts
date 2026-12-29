@@ -9,7 +9,7 @@ import {
   LanguageSupport,
 } from '@codemirror/language';
 import { autocompletion } from '@codemirror/autocomplete';
-import { Prec } from '@codemirror/state';
+import { EditorState, Prec } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { opelCompletions } from '../autocomplete';
 import { createRuntimeContext } from '../runtime';
@@ -70,11 +70,21 @@ const completionInfoTheme = Prec.lowest(
   })
 );
 
+const singleSelection = Prec.highest(
+  EditorState.transactionFilter.of((transaction) => {
+    const selection = transaction.newSelection;
+    return selection.ranges.length > 1
+      ? [transaction, { selection: selection.asSingle(), sequential: true }]
+      : transaction;
+  })
+);
+
 export function createOpelLanguageSupport(runtimeContext: RuntimeContext) {
   return new LanguageSupport(opelLanguage, [
     opelLanguage.data.of({ autocomplete: opelCompletions(runtimeContext) }),
     autocompletion(),
     completionInfoTheme,
+    singleSelection,
   ]);
 }
 

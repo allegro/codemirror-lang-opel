@@ -366,6 +366,28 @@ describe('stable calls', () => {
     });
   });
 
+  describe('deeply nested calls', () => {
+    const runtime = stableRuntime(['shapeFor']);
+    const nested = (depth: number) =>
+      'shapeFor('.repeat(depth) + '1' + ')'.repeat(depth);
+
+    it('matches calls nested a few levels deep', () => {
+      expect(
+        lint(`if (${nested(3)} != null) 'id: ' + ${nested(3)}.id else ''`, {
+          runtime,
+        })
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('leaves extremely nested calls unstable instead of growing their identity', () => {
+      expect(
+        lint(`if (${nested(60)} != null) 'id: ' + ${nested(60)}.id else ''`, {
+          runtime,
+        })
+      ).toContainEqual(nullableShapeId);
+    });
+  });
+
   describe('arguments without a stable identity', () => {
     const runtime = stableRuntime(['shapeFor']);
 

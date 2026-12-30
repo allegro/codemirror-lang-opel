@@ -3401,10 +3401,10 @@ function operatorKey(
   const key = `operator:${operator}:${JSON.stringify(commutative ? keys.sort() : keys)}`;
   // Each key embeds its operands' keys, so a long chain of operators would
   // otherwise grow without bound. An expression that large is left unstable.
-  return key.length <= MAX_OPERAND_KEY_LENGTH ? key : undefined;
+  return key.length <= MAX_IDENTITY_KEY_LENGTH ? key : undefined;
 }
 
-const MAX_OPERAND_KEY_LENGTH = 1024;
+const MAX_IDENTITY_KEY_LENGTH = 1024;
 
 const ARITHMETIC_OPERATORS: Partial<Record<string, string>> = {
   [NODE.Plus]: '+',
@@ -3445,13 +3445,18 @@ function withStableCallPath(
     return value;
   }
   const argumentKeys = args.map(stableOperandKey);
-  if (!callee || argumentKeys.includes(undefined)) {
+  const argumentList = JSON.stringify(argumentKeys);
+  // Each key embeds its arguments' keys, so deeply nested calls are left unstable.
+  if (
+    !callee ||
+    argumentKeys.includes(undefined) ||
+    argumentList.length > MAX_IDENTITY_KEY_LENGTH
+  ) {
     return rest;
   }
   const segments = [...callee.segments];
   const last = segments.length - 1;
-  segments[last] =
-    `${segments[last]}(${JSON.stringify(argumentKeys)})#${stableSignatureKey}`;
+  segments[last] = `${segments[last]}(${argumentList})#${stableSignatureKey}`;
   return applyPathNarrowing(env, {
     ...rest,
     path: { root: callee.root, segments },

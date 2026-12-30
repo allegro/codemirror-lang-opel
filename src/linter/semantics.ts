@@ -696,8 +696,7 @@ function analyzeUnary(
     )
   ) {
     const isInteger =
-      !hasUnknown &&
-      types.every((type) => type === 'integer' || type === 'null');
+      !hasUnknown && types.every((type) => type === 'integer' || type === 'null');
     schema = {
       type: isInteger ? 'integer' : 'number',
     };

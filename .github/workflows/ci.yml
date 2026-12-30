@@ -19,6 +19,8 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
 
       - run: npm ci --ignore-scripts
+      - run: npm run lint
+      - run: npm run format:check
       - run: npm run build
       - run: npm test
 

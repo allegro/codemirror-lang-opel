@@ -410,7 +410,10 @@ function literalType(value: SchemaValue, runtime: OpelRuntime): string {
       value.root ?? value.schema,
       runtime
     );
-    if (types.length === 1 && (types[0] === 'number' || types[0] === 'integer')) {
+    if (
+      types.length === 1 &&
+      (types[0] === 'number' || types[0] === 'integer')
+    ) {
       return types[0];
     }
   }
@@ -490,7 +493,9 @@ export function isValueCompatibleWithSchema(
     }
     if (
       variant.enum &&
-      !variant.enum.some((item) => matchesLiteralConstraint(value, item, runtime))
+      !variant.enum.some((item) =>
+        matchesLiteralConstraint(value, item, runtime)
+      )
     ) {
       continue;
     }
@@ -554,12 +559,7 @@ function isObjectCompatibleWithSchema(
     ];
     if (
       !propertySchemas.every((propertySchema) =>
-        isValueCompatibleWithSchema(
-          childValue,
-          propertySchema,
-          root,
-          runtime
-        )
+        isValueCompatibleWithSchema(childValue, propertySchema, root, runtime)
       )
     ) {
       return false;

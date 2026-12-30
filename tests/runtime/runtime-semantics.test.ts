@@ -1230,7 +1230,7 @@ describe('runtime-aware semantics', () => {
       );
       expect(fractionalStart).toHaveLength(1);
       expect(fractionalStart[0].message).toContain(
-        'not assignable to parameter of type \'integer\''
+        "not assignable to parameter of type 'integer'"
       );
     }
 
@@ -1240,7 +1240,7 @@ describe('runtime-aware semantics', () => {
     );
     expect(dividedStart).toHaveLength(1);
     expect(dividedStart[0].message).toContain(
-      'not assignable to parameter of type \'integer\''
+      "not assignable to parameter of type 'integer'"
     );
   });
 
@@ -1252,7 +1252,7 @@ describe('runtime-aware semantics', () => {
 
     expect(diagnostics).toHaveLength(1);
     expect(diagnostics[0].message).toContain(
-      'not assignable to parameter of type \'integer\''
+      "not assignable to parameter of type 'integer'"
     );
   });
 
@@ -1266,7 +1266,7 @@ describe('runtime-aware semantics', () => {
 
       expect(diagnostics).toHaveLength(1);
       expect(diagnostics[0].message).toContain(
-        'not assignable to parameter of type \'integer\''
+        "not assignable to parameter of type 'integer'"
       );
     }
   );
@@ -1342,7 +1342,10 @@ describe('runtime-aware semantics', () => {
             functions: {
               numeric: {
                 signatures: [
-                  { parameters: [{ schema: { type: 'number' } }], returns: true },
+                  {
+                    parameters: [{ schema: { type: 'number' } }],
+                    returns: true,
+                  },
                 ],
               },
             },
@@ -1396,7 +1399,10 @@ describe('runtime-aware semantics', () => {
             functions: {
               numeric: {
                 signatures: [
-                  { parameters: [{ schema: { type: 'number' } }], returns: true },
+                  {
+                    parameters: [{ schema: { type: 'number' } }],
+                    returns: true,
+                  },
                 ],
               },
             },

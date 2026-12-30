@@ -3348,10 +3348,12 @@ function stableOperandKey(value: Value): string | undefined {
       return `string:${JSON.stringify(literal)}`;
     case 'boolean':
       return `boolean:${literal}`;
-    case 'number':
-      // `1` and `1.0` are different values at runtime, so the written form
-      // decides the kind; `1.5` and `1.50` are the same decimal.
-      return `${/^-?\d+$/.test(value.numericText ?? '') ? 'integer' : 'decimal'}:${literal}`;
+    case 'number': {
+      // The runtime keeps a number's scale: `1`, `1.0` and `1.50` are different
+      // arguments, and `1.50` prints as "1.50".
+      const key = numericLiteralKey(value);
+      return key === undefined ? undefined : `number:${key}`;
+    }
   }
   const path = value.path ?? value.computedPropertyPath;
   return path ? `path:${stablePathKey(path)}` : undefined;

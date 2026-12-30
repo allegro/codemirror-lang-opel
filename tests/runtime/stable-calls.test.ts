@@ -197,14 +197,24 @@ describe('stable calls', () => {
       ).toContainEqual(nullableShapeId);
     });
 
-    it('reuses a null check between decimal literals with the same value', () => {
+    it('reuses a null check for the same decimal literal', () => {
+      const runtime = stableRuntime(['shapeScaled']);
+      expect(
+        lint(
+          "if (shapeScaled(1.5) != null) 'id: ' + shapeScaled(1.5).id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('does not reuse a null check between decimals written with a different scale', () => {
       const runtime = stableRuntime(['shapeScaled']);
       expect(
         lint(
           "if (shapeScaled(1.5) != null) 'id: ' + shapeScaled(1.50).id else ''",
           { runtime }
         )
-      ).not.toContainEqual(nullableShapeId);
+      ).toContainEqual(nullableShapeId);
     });
 
     it('does not reuse a null check between a number and a string literal', () => {

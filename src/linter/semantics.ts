@@ -2285,7 +2285,11 @@ function analyzeOperators(
           ...(condition ? { condition: { evaluate: condition } } : {}),
           operandKey:
             equalityOperators.length === 1 && values.length === 2
-              ? operatorKey(equalityOperators[0].name, values, true)
+              ? operatorKey(
+                  equalityOperators[0].name,
+                  values,
+                  haveSameKnownType(values[0], values[1], ctx)
+                )
               : undefined,
         };
       }
@@ -3412,6 +3416,17 @@ const ARITHMETIC_OPERATORS: Partial<Record<string, string>> = {
   [NODE.Multiply]: '*',
   [NODE.Divide]: '/',
 };
+
+// The runtime converts the right operand of `==` to the left operand's type, so
+// swapping operands of different types can change the result. Operands of the
+// same known type compare symmetrically.
+function haveSameKnownType(left: Value, right: Value, ctx: SemanticContext) {
+  return [['string'], ['boolean'], ['integer', 'number']].some(
+    (types) =>
+      valueHasOnlyTypes(left, ctx.runtime, types) &&
+      valueHasOnlyTypes(right, ctx.runtime, types)
+  );
+}
 
 function arithmeticOperandKey(
   operator: string,

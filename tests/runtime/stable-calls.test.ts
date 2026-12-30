@@ -600,6 +600,48 @@ describe('stable calls', () => {
       }
     );
 
+    it.each([['=='], ['!=']])(
+      'matches %s with the operands swapped when both are strings',
+      (operator) => {
+        expect(
+          lint(
+            `if (shapeFor(axisScale ${operator} 'x') != null) 'id: ' + shapeFor('x' ${operator} axisScale).id else ''`,
+            { runtime }
+          )
+        ).not.toContainEqual(nullableShapeId);
+      }
+    );
+
+    it('matches == with the operands swapped when both are booleans', () => {
+      expect(
+        lint(
+          "if (shapeFor((config.size == 1) == (config.depth == 1)) != null) 'id: ' + shapeFor((config.depth == 1) == (config.size == 1)).id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it.each([['=='], ['!=']])(
+      'does not match %s with the operands swapped when their types differ',
+      (operator) => {
+        expect(
+          lint(
+            `if (shapeFor(axisScale ${operator} 1) != null) 'id: ' + shapeFor(1 ${operator} axisScale).id else ''`,
+            { runtime }
+          )
+        ).toContainEqual(nullableShapeId);
+      }
+    );
+
+    it('does not match == with the operands swapped when one type is unknown', () => {
+      expect(
+        lint(
+          "if (shapeFor(selector == 1) != null) 'id: ' + shapeFor(1 == selector).id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
     it('does not match == with !=', () => {
       expect(
         lint(

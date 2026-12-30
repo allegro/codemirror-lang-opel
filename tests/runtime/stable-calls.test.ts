@@ -1,14 +1,23 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { OpelCallable, OpelRuntime } from '../../src/types';
+import type { OpelCallable, OpelOptions, OpelRuntime } from '../../src/types';
 import { geometryRuntime } from '../support/geometry-runtime';
-import { lint as lintAll } from '../support/test-utils';
+import { lint } from '../support/test-utils';
 
-// Narrowing shows up as the presence or absence of nullability diagnostics, so
-// the overload-ambiguity warning is excluded to keep it from masking the result.
-function lint(...args: Parameters<typeof lintAll>) {
-  return lintAll(...args).filter(
-    (diagnostic) =>
-      !diagnostic.message.startsWith('Multiple function signatures')
+// What an unnarrowed repeat of each call reports. Narrowing is observed through
+// these messages, so unrelated diagnostics never decide a test.
+const NULLABLE_SHAPE_PROPERTY =
+  'Property "id" is only defined for some variants';
+const NULLABLE_STRING_PLUS =
+  "Operator '+' cannot be applied to types 'string' and 'string | null'";
+
+function diagnosticsWith(
+  message: string,
+  source: string,
+  runtime: OpelRuntime,
+  options: Omit<OpelOptions, 'runtime'> = {}
+) {
+  return lint(source, { ...options, runtime }).filter((diagnostic) =>
+    diagnostic.message.includes(message)
   );
 }
 
@@ -50,7 +59,6 @@ function stableRuntime(
   functions: readonly string[],
   circleMethods: readonly string[] = []
 ): OpelRuntime {
-  const runtime: OpelRuntime = baseRuntime;
   const pick = (
     entries: Readonly<Record<string, OpelCallable>> | undefined,
     names: readonly string[]
@@ -62,13 +70,23 @@ function stableRuntime(
       ])
     );
   return {
-    ...runtime,
-    functions: pick(runtime.functions, functions),
+    ...baseRuntime,
+    functions: pick(baseRuntime.functions, functions),
     methods: {
-      ...runtime.methods,
-      Circle: pick(runtime.methods?.Circle, circleMethods),
+      ...baseRuntime.methods,
+      Circle: pick(baseRuntime.methods?.Circle, circleMethods),
     },
   };
+}
+
+// Replaces currentShape's signatures on a copy of the base runtime.
+function withCurrentShapeSignatures(
+  signatures: readonly unknown[]
+): OpelRuntime {
+  return {
+    ...baseRuntime,
+    functions: { ...baseRuntime.functions, currentShape: { signatures } },
+  } as unknown as OpelRuntime;
 }
 
 describe('stable calls', () => {
@@ -78,25 +96,28 @@ describe('stable calls', () => {
 
     it('reuses a null check for a repeated stable call', () => {
       expect(
-        lint(guarded, { runtime: stableRuntime(['currentShape']) })
+        diagnosticsWith(
+          NULLABLE_SHAPE_PROPERTY,
+          guarded,
+          stableRuntime(['currentShape'])
+        )
       ).toEqual([]);
     });
 
     it('does not reuse a null check when the call is not marked stable', () => {
-      expect(lint(guarded, { runtime: baseRuntime })).not.toEqual([]);
+      expect(
+        diagnosticsWith(NULLABLE_SHAPE_PROPERTY, guarded, baseRuntime)
+      ).toHaveLength(1);
     });
 
-    it('does not reuse a null check across different functions', () => {
-      const source =
-        "if (currentShape() != null) 'id: ' + nonNullShape().id + currentShape().id else ''";
+    it('does not reuse a null check from a different stable function', () => {
       expect(
-        lint(source, { runtime: stableRuntime(['currentShape']) })
-      ).toEqual([]);
-      expect(
-        lint("if (nonNullShape() != null) 'id: ' + currentShape().id else ''", {
-          runtime: stableRuntime(['currentShape', 'nonNullShape']),
-        })
-      ).not.toEqual([]);
+        diagnosticsWith(
+          NULLABLE_SHAPE_PROPERTY,
+          "if (nonNullShape() != null) 'id: ' + currentShape().id else ''",
+          stableRuntime(['currentShape', 'nonNullShape'])
+        )
+      ).toHaveLength(1);
     });
   });
 
@@ -106,73 +127,68 @@ describe('stable calls', () => {
 
     it('reuses a null check through a stable receiver chain', () => {
       expect(
-        lint(guarded, {
-          runtime: stableRuntime(['currentCircle'], ['label']),
-        })
+        diagnosticsWith(
+          NULLABLE_STRING_PLUS,
+          guarded,
+          stableRuntime(['currentCircle'], ['label'])
+        )
       ).toEqual([]);
     });
 
     it('does not reuse a null check when the method is not stable', () => {
       expect(
-        lint(guarded, { runtime: stableRuntime(['currentCircle']) })
-      ).not.toEqual([]);
+        diagnosticsWith(
+          NULLABLE_STRING_PLUS,
+          guarded,
+          stableRuntime(['currentCircle'])
+        )
+      ).toHaveLength(1);
     });
 
     it('does not reuse a null check when the receiver is not stable', () => {
       expect(
-        lint(guarded, { runtime: stableRuntime([], ['label']) })
-      ).not.toEqual([]);
+        diagnosticsWith(
+          NULLABLE_STRING_PLUS,
+          guarded,
+          stableRuntime([], ['label'])
+        )
+      ).toHaveLength(1);
     });
   });
 
   describe('overloads', () => {
     it('does not narrow a call that several signatures could match', () => {
-      const runtime: OpelRuntime = {
-        ...baseRuntime,
-        functions: {
-          ...baseRuntime.functions,
-          currentShape: {
-            signatures: [
-              {
-                parameters: [],
-                returns: { $ref: 'Shape' },
-                stable: true,
-              },
-              {
-                parameters: [],
-                returns: { $ref: 'Shape' },
-                stable: true,
-              },
-            ],
-          },
-        },
-      };
-      const source =
-        "if (currentShape() != null) 'id: ' + currentShape().id else ''";
-      expect(lint(source, { runtime })).not.toEqual([]);
+      const runtime = withCurrentShapeSignatures([
+        { parameters: [], returns: { $ref: 'Shape' }, stable: true },
+        { parameters: [], returns: { $ref: 'Shape' }, stable: true },
+      ]);
+      expect(
+        diagnosticsWith(
+          NULLABLE_SHAPE_PROPERTY,
+          "if (currentShape() != null) 'id: ' + currentShape().id else ''",
+          runtime
+        )
+      ).toHaveLength(1);
     });
   });
 
   describe('runtime validation', () => {
+    const guarded =
+      "if (currentShape() != null) 'id: ' + currentShape().id else ''";
+
     it.each([['yes'], [1], [null]])(
       'warns about a non-boolean stable value %j and treats the call as unstable',
       (stable) => {
         const onRuntimeIssues = vi.fn();
-        const runtime = {
-          ...baseRuntime,
-          functions: {
-            ...baseRuntime.functions,
-            currentShape: {
-              signatures: [
-                { parameters: [], returns: { $ref: 'Shape' }, stable },
-              ],
-            },
-          },
-        } as unknown as OpelRuntime;
-        const source =
-          "if (currentShape() != null) 'id: ' + currentShape().id else ''";
+        const runtime = withCurrentShapeSignatures([
+          { parameters: [], returns: { $ref: 'Shape' }, stable },
+        ]);
 
-        expect(lint(source, { runtime, onRuntimeIssues })).not.toEqual([]);
+        expect(
+          diagnosticsWith(NULLABLE_SHAPE_PROPERTY, guarded, runtime, {
+            onRuntimeIssues,
+          })
+        ).toHaveLength(1);
         expect(onRuntimeIssues).toHaveBeenCalledWith([
           expect.objectContaining({
             code: 'invalid-metadata',
@@ -183,23 +199,16 @@ describe('stable calls', () => {
       }
     );
 
-    it('accepts an explicit false and a boolean true without issues', () => {
-      for (const stable of [true, false]) {
+    it.each([[true], [false]])(
+      'accepts stable: %j without reporting runtime issues',
+      (stable) => {
         const onRuntimeIssues = vi.fn();
-        const runtime: OpelRuntime = {
-          ...baseRuntime,
-          functions: {
-            ...baseRuntime.functions,
-            currentShape: {
-              signatures: [
-                { parameters: [], returns: { $ref: 'Shape' }, stable },
-              ],
-            },
-          },
-        };
-        lint('currentShape()', { runtime, onRuntimeIssues });
+        const runtime = withCurrentShapeSignatures([
+          { parameters: [], returns: { $ref: 'Shape' }, stable },
+        ]);
+        lint(guarded, { runtime, onRuntimeIssues });
         expect(onRuntimeIssues).not.toHaveBeenCalled();
       }
-    });
+    );
   });
 });

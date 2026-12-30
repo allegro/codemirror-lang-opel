@@ -15,6 +15,15 @@ const nullableStringPlus = expect.objectContaining({
   ),
 });
 
+const nullableShapeRadius = expect.objectContaining({
+  message: expect.stringContaining(
+    'Property "radius" is only defined for some variants'
+  ),
+});
+const idOnNull = expect.objectContaining({
+  message: expect.stringContaining('Property "id" is not defined'),
+});
+
 const shapeFunction = (parameter: OpelSchema): OpelCallable => ({
   signatures: [
     { parameters: [{ schema: parameter }], returns: { $ref: 'Shape' } },
@@ -47,6 +56,9 @@ const baseRuntime: OpelRuntime = {
     ...geometryRuntime.functions,
     currentCircle: {
       signatures: [{ parameters: [], returns: { $ref: 'Circle' } }],
+    },
+    otherShape: {
+      signatures: [{ parameters: [], returns: { $ref: 'Shape' } }],
     },
     shapeAt: shapeFunction({ type: 'integer' }),
     shapeScaled: shapeFunction({ type: 'number' }),
@@ -766,15 +778,7 @@ describe('stable calls', () => {
   });
 
   describe('narrowing parity', () => {
-    const runtime = stableRuntime(['currentShape']);
-    const nullableShapeRadius = expect.objectContaining({
-      message: expect.stringContaining(
-        'Property "radius" is only defined for some variants'
-      ),
-    });
-    const idOnNull = expect.objectContaining({
-      message: expect.stringContaining('Property "id" is not defined'),
-    });
+    const runtime = stableRuntime(['currentShape', 'otherShape']);
 
     it('refines a property read on a stable call by an earlier check', () => {
       expect(
@@ -847,12 +851,34 @@ describe('stable calls', () => {
       ).toContainEqual(nullableShapeId);
     });
 
-    it('does not carry narrowing between separate expressions', () => {
-      const guarded = "currentShape() != null && currentShape().id == 'a'";
-      expect(lint(guarded, { runtime })).not.toContainEqual(nullableShapeId);
-      expect(lint('currentShape().id', { runtime })).toContainEqual(
-        nullableShapeId
-      );
+    it('keeps narrowing when both sides of || narrow the same call', () => {
+      expect(
+        lint(
+          "if ((currentShape() != null && selector) || (currentShape() != null && !selector)) currentShape().id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('drops narrowing when only one side of || narrows the call', () => {
+      expect(
+        lint(
+          "if ((currentShape() != null && selector) || selector) currentShape().id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it('narrows two different stable calls independently', () => {
+      const source =
+        "if (currentShape() == null || otherShape() == null) '' else currentShape().id + otherShape().id";
+      expect(lint(source, { runtime })).not.toContainEqual(nullableShapeId);
+      expect(
+        lint(
+          "if (currentShape() == null) '' else currentShape().id + otherShape().id",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
     });
   });
 

@@ -94,39 +94,36 @@ describe('unconstrained inference alternatives', () => {
     "pick(selector) + '!'",
     "'!' + pick(selector)",
     'pick(selector) + suffix',
-  ])(
-    'allows string concatenation with an unknown result: %s',
-    (expression) => {
-      const runtime: OpelRuntime = {
-        ...geometryRuntime,
-        globals: { ...geometryRuntime.globals, suffix: { const: '!' } },
-        functions: {
-          ...geometryRuntime.functions,
-          pick: {
-            signatures: [
-              {
-                parameters: [{ schema: { type: 'integer' } }],
-                returns: { type: 'string' },
-              },
-              {
-                parameters: [{ schema: { type: 'string' } }],
-                returns: true,
-              },
-            ],
-          },
+  ])('allows string concatenation with an unknown result: %s', (expression) => {
+    const runtime: OpelRuntime = {
+      ...geometryRuntime,
+      globals: { ...geometryRuntime.globals, suffix: { const: '!' } },
+      functions: {
+        ...geometryRuntime.functions,
+        pick: {
+          signatures: [
+            {
+              parameters: [{ schema: { type: 'integer' } }],
+              returns: { type: 'string' },
+            },
+            {
+              parameters: [{ schema: { type: 'string' } }],
+              returns: true,
+            },
+          ],
         },
-      };
+      },
+    };
 
-      expect(lint(`acceptString(${expression})`, { runtime })).toEqual([
-        expect.objectContaining({
-          severity: 'warning',
-          message: expect.stringContaining(
-            'Multiple function signatures could match this call'
-          ),
-        }),
-      ]);
-    }
-  );
+    expect(lint(`acceptString(${expression})`, { runtime })).toEqual([
+      expect.objectContaining({
+        severity: 'warning',
+        message: expect.stringContaining(
+          'Multiple function signatures could match this call'
+        ),
+      }),
+    ]);
+  });
 
   it.each(['selector + 1', '1 + selector'])(
     'allows a string result with an unknown operand: %s',

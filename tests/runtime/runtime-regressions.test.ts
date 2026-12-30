@@ -18,7 +18,10 @@ describe('runtime inference regressions', () => {
     });
     const runtime: OpelRuntime = {
       functions: {
-        takeList: takes({ type: 'array', items: { type: ['string', 'integer'] } }),
+        takeList: takes({
+          type: 'array',
+          items: { type: ['string', 'integer'] },
+        }),
         takeMap: takes(map),
         takeMapList: takes({ type: 'array', items: map }),
         takeExactList: takes({ const: ['ab', 1] }),

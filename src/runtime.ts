@@ -414,6 +414,17 @@ function validateCallable(
       return;
     }
     addMetadataIssues(signature, signaturePath, issues);
+    if ('stable' in signature && typeof signature.stable !== 'boolean') {
+      issues.push(
+        issue(
+          'invalid-metadata',
+          `${signaturePath}/stable`,
+          'stable must be a boolean',
+          'warning'
+        )
+      );
+      delete signature.stable;
+    }
     let optional = false;
     signature.parameters.forEach((parameter, parameterIndex) => {
       const parameterPath = `${signaturePath}/parameters/${parameterIndex}`;

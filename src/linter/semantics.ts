@@ -58,6 +58,9 @@ type StablePath = { root: string; segments: string[] };
 const LAMBDA_RETURN_ROOTS = new WeakMap<OpelSignature, OpelSchema>();
 type Value = SchemaValue & {
   callable?: OpelCallable;
+  // Set by call analysis when a single resolved signature is marked stable.
+  // The call site turns it into a path and clears it.
+  stableSignatureIndex?: number;
   error?: boolean;
   // A read can produce null outside its inferred schema, such as for an absent key.
   mayReadNull?: boolean;
@@ -634,7 +637,8 @@ function analyzeUnary(
     )
   ) {
     const isInteger =
-      !hasUnknown && types.every((type) => type === 'integer' || type === 'null');
+      !hasUnknown &&
+      types.every((type) => type === 'integer' || type === 'null');
     schema = {
       type: isInteger ? 'integer' : 'number',
     };
@@ -1611,7 +1615,13 @@ function analyzeFunctionCall(
     return { schema: ANY_VALUE_SCHEMA };
   }
 
-  return analyzeCall(value.callable, args, node, ctx, argNodes);
+  const result = analyzeCall(value.callable, args, node, ctx, argNodes);
+  // Only runtime functions are identified by name; a local binding may shadow one.
+  const callee =
+    !value.path && !env.has(name)
+      ? { root: 'function', segments: [`${name}()`] }
+      : undefined;
+  return withStableCallPath(env, result, callee, args.length);
 }
 
 // Parameters remain unknown; calls check arity but do not specialize the body.
@@ -1691,7 +1701,16 @@ function analyzePostfixExpression(
       const argNodes =
         method.getChild(NODE.Args)?.getChildren(NODE.Expression) ?? [];
       const args = argNodes.map((arg) => analyzeExpression(arg, env, ctx));
-      value = analyzeMethodCall(value, name, args, method, ctx, argNodes);
+      const receiver = value;
+      value = withStableCallPath(
+        env,
+        analyzeMethodCall(receiver, name, args, method, ctx, argNodes),
+        receiver.path && {
+          root: receiver.path.root,
+          segments: [...receiver.path.segments, `${name}()`],
+        },
+        args.length
+      );
     } else if (field) {
       const dot = field.getChild(NODE.Identifier);
       if (dot) {
@@ -3287,7 +3306,34 @@ function analyzeCall(
     mayReadNull: signatures.some((item) =>
       LAMBDA_RETURN_MAY_READ_NULL.has(item)
     ),
+    ...(signatures.length === 1 && signature.stable
+      ? { stableSignatureIndex: callable.signatures.indexOf(signature) }
+      : {}),
   };
+}
+
+// A stable call is identified by its callee and resolved signature, so repeated
+// identical calls share a path and therefore share narrowing.
+function withStableCallPath(
+  env: Environment,
+  value: Value,
+  callee: StablePath | undefined,
+  argCount: number
+): Value {
+  const { stableSignatureIndex, ...rest } = value;
+  if (stableSignatureIndex === undefined) {
+    return value;
+  }
+  if (!callee || argCount > 0) {
+    return rest;
+  }
+  const segments = [...callee.segments];
+  const last = segments.length - 1;
+  segments[last] = `${segments[last]}#${stableSignatureIndex}`;
+  return applyPathNarrowing(env, {
+    ...rest,
+    path: { root: callee.root, segments },
+  });
 }
 
 function unknownRuntimeSymbolMessage(
@@ -3549,11 +3595,19 @@ function analyzeMethodCall(
     // An unknown receiver alternative may return any schema, so keep that result in the join.
     resultValues.push({ schema: ANY_VALUE_SCHEMA, root: receiver.schema });
   }
+  // A stable method call needs exactly one receiver alternative to identify it.
+  const stableSignatureIndex =
+    callables.length === 1 &&
+    supported.length === alternatives.length &&
+    !supported.includes(undefined)
+      ? results[0].stableSignatureIndex
+      : undefined;
   return {
     schema: createUnionSchema(
       resultValues.map((result) => result.schema),
       resultValues.map((result) => result.root)
     ),
+    ...(stableSignatureIndex !== undefined ? { stableSignatureIndex } : {}),
   };
 }
 

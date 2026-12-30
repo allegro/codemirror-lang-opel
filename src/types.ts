@@ -45,6 +45,13 @@ export interface OpelSignature {
   readonly parameters: readonly OpelParameter[];
   readonly returns: OpelSchema;
   readonly deprecated?: boolean | string;
+  /**
+   * Promises that a call to this signature returns the same value for the same
+   * callee, receiver, and arguments during one expression evaluation. The
+   * linter reuses narrowing for identical stable calls. It does not verify
+   * the promise.
+   */
+  readonly stable?: boolean;
 }
 
 export interface OpelCallable {

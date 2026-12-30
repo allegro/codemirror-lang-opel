@@ -42,6 +42,15 @@ const baseRuntime: OpelRuntime = {
       required: ['size', 'depth'],
       additionalProperties: false,
     },
+    people: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { name: { type: 'string' } },
+        required: ['name'],
+        additionalProperties: false,
+      },
+    },
   },
   functions: {
     ...geometryRuntime.functions,
@@ -236,6 +245,18 @@ describe('stable calls', () => {
         expect(unnarrowed(guard('shapeAt', 'config.size'), 'shapeAt')).toEqual(
           []
         );
+      });
+
+      it('reuses a null check for a property read on an index read', () => {
+        expect(
+          unnarrowed(guard('shapeFor', 'people[0].name'), 'shapeFor')
+        ).toEqual([]);
+        expect(
+          unnarrowed(
+            guard('shapeFor', 'people[0].name', 'people[1].name'),
+            'shapeFor'
+          )
+        ).toHaveLength(1);
       });
 
       it('reuses a null check for the same index read', () => {

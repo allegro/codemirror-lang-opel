@@ -1618,9 +1618,9 @@ function analyzeFunctionCall(
   // Only runtime functions are identified by name; a local binding may shadow one.
   const callee =
     !value.path && !env.has(name)
-      ? { root: 'function', segments: [`${name}()`] }
+      ? { root: 'function', segments: [name] }
       : undefined;
-  return withStableCallPath(env, result, callee, args.length);
+  return withStableCallPath(env, result, callee, args);
 }
 
 // Parameters remain unknown; calls check arity but do not specialize the body.
@@ -1706,9 +1706,9 @@ function analyzePostfixExpression(
         analyzeMethodCall(receiver, name, args, method, ctx, argNodes),
         receiver.path && {
           root: receiver.path.root,
-          segments: [...receiver.path.segments, `${name}()`],
+          segments: [...receiver.path.segments, name],
         },
-        args.length
+        args
       );
     } else if (field) {
       const dot = field.getChild(NODE.Identifier);
@@ -1795,10 +1795,23 @@ function analyzePostfixExpression(
               itemValues.map((item) => item.schema),
               itemValues.map((item) => item.root)
             );
+            // A literal index identifies a repeated read without enabling narrowing.
+            const receiverIdentity = value.computedPropertyPath ?? value.path;
             value = {
               schema: itemSchema,
               root: itemValues[0]?.root ?? receiverRoot,
               mayReadNull,
+              ...(receiverIdentity && listIndex !== undefined
+                ? {
+                    computedPropertyPath: {
+                      root: receiverIdentity.root,
+                      segments: [
+                        ...receiverIdentity.segments,
+                        `[${listIndex}]`,
+                      ],
+                    },
+                  }
+                : {}),
             };
           }
         } else if (
@@ -3317,24 +3330,55 @@ function analyzeCall(
   };
 }
 
-// A stable call is identified by its callee and resolved signature, so repeated
-// identical calls share a path and therefore share narrowing.
+// Literals are keyed by kind plus value, so quote style is ignored while `1`,
+// `1.0` and `'1'` stay distinct. Bindings, globals, property reads and stable
+// calls are keyed by their path. Anything else has no stable identity.
+function stableOperandKey(value: Value): string | undefined {
+  if (value.error) {
+    return undefined;
+  }
+  const path = value.path ?? value.computedPropertyPath;
+  if (path) {
+    return `path:${stablePathKey(path)}`;
+  }
+  const { literal } = value;
+  if (literal === null) {
+    return 'null';
+  }
+  switch (typeof literal) {
+    case 'string':
+      return `string:${JSON.stringify(literal)}`;
+    case 'boolean':
+      return `boolean:${literal}`;
+    case 'number': {
+      const type = (value.schema as { type?: string }).type;
+      return `${type}:${literal}`;
+    }
+    default:
+      return undefined;
+  }
+}
+
+// A stable call is identified by its callee, arguments and matching signatures,
+// so repeated identical calls share a path and therefore share narrowing.
 function withStableCallPath(
   env: Environment,
   value: Value,
   callee: StablePath | undefined,
-  argCount: number
+  args: Value[]
 ): Value {
   const { stableSignatureKey, ...rest } = value;
   if (stableSignatureKey === undefined) {
     return value;
   }
-  if (!callee || argCount > 0) {
+  const argumentKeys = args.map(stableOperandKey);
+  if (!callee || argumentKeys.includes(undefined)) {
     return rest;
   }
   const segments = [...callee.segments];
   const last = segments.length - 1;
-  segments[last] = `${segments[last]}#${stableSignatureKey}`;
+  segments[last] =
+    `${segments[last]}(${JSON.stringify(argumentKeys)})#${stableSignatureKey}`;
   return applyPathNarrowing(env, {
     ...rest,
     path: { root: callee.root, segments },

@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { OpelCallable, OpelOptions, OpelRuntime } from '../../src/types';
+import type {
+  OpelCallable,
+  OpelOptions,
+  OpelRuntime,
+  OpelSchema,
+} from '../../src/types';
 import { geometryRuntime } from '../support/geometry-runtime';
 import { lint } from '../support/test-utils';
 
@@ -19,15 +24,35 @@ function diagnosticsWith(
   );
 }
 
-// The shared geometry runtime plus a no-argument function returning a Circle and
-// a Circle method with a nullable result, so a stable receiver chain can be tested.
+const shapeFunction = (parameter: OpelSchema): OpelCallable => ({
+  signatures: [
+    { parameters: [{ schema: parameter }], returns: { $ref: 'Shape' } },
+  ],
+});
+
+// The shared geometry runtime plus calls that return nullable results, so stable
+// receiver chains and calls with arguments can be tested.
 const baseRuntime: OpelRuntime = {
   ...geometryRuntime,
+  globals: {
+    ...geometryRuntime.globals,
+    config: {
+      type: 'object',
+      properties: { size: { type: 'integer' }, depth: { type: 'integer' } },
+      required: ['size', 'depth'],
+      additionalProperties: false,
+    },
+  },
   functions: {
     ...geometryRuntime.functions,
     currentCircle: {
       signatures: [{ parameters: [], returns: { $ref: 'Circle' } }],
     },
+    shapeAt: shapeFunction({ type: 'integer' }),
+    shapeScaled: shapeFunction({ type: 'number' }),
+    shapeNamed: shapeFunction({ type: 'string' }),
+    shapeFor: shapeFunction(true),
+    count: { signatures: [{ parameters: [], returns: { type: 'integer' } }] },
   },
   methods: {
     ...geometryRuntime.methods,
@@ -36,6 +61,14 @@ const baseRuntime: OpelRuntime = {
       label: {
         signatures: [
           { parameters: [], returns: { type: 'string', nullable: true } },
+        ],
+      },
+      labelAt: {
+        signatures: [
+          {
+            parameters: [{ schema: { type: 'integer' } }],
+            returns: { type: 'string', nullable: true },
+          },
         ],
       },
     },
@@ -116,6 +149,158 @@ describe('stable calls', () => {
           stableRuntime(['currentShape', 'nonNullShape'])
         )
       ).toHaveLength(1);
+    });
+  });
+
+  describe('calls with arguments', () => {
+    // Reports the unnarrowed read of `.id` from the repeat of a guarded call.
+    const unnarrowed = (source: string, ...stable: string[]) =>
+      diagnosticsWith(NULLABLE_SHAPE_PROPERTY, source, stableRuntime(stable));
+    const guard = (fn: string, first: string, second = first) =>
+      `if (${fn}(${first}) != null) 'id: ' + ${fn}(${second}).id else ''`;
+
+    describe('literal arguments', () => {
+      it('reuses a null check for the same literal', () => {
+        expect(unnarrowed(guard('shapeAt', '1'), 'shapeAt')).toEqual([]);
+      });
+
+      it('does not reuse a null check for a different literal', () => {
+        expect(unnarrowed(guard('shapeAt', '1', '2'), 'shapeAt')).toHaveLength(
+          1
+        );
+      });
+
+      it('ignores the quote style of a string literal', () => {
+        expect(
+          unnarrowed(guard('shapeNamed', "'a'", '"a"'), 'shapeNamed')
+        ).toEqual([]);
+      });
+
+      it('distinguishes a different string literal', () => {
+        expect(
+          unnarrowed(guard('shapeNamed', "'a'", "'b'"), 'shapeNamed')
+        ).toHaveLength(1);
+      });
+
+      it('matches number literals of the same type and value', () => {
+        expect(
+          unnarrowed(guard('shapeScaled', '1', '1.0'), 'shapeScaled')
+        ).toEqual([]);
+        expect(
+          unnarrowed(guard('shapeScaled', '1.5', '1.50'), 'shapeScaled')
+        ).toEqual([]);
+      });
+
+      it('keeps number literals of different values distinct', () => {
+        expect(
+          unnarrowed(guard('shapeScaled', '1', '1.5'), 'shapeScaled')
+        ).toHaveLength(1);
+      });
+
+      it('keeps a number literal and a string literal distinct', () => {
+        expect(
+          unnarrowed(guard('shapeFor', '1', "'1'"), 'shapeFor')
+        ).toHaveLength(1);
+      });
+    });
+
+    describe('bindings and globals', () => {
+      it('reuses a null check for the same binding', () => {
+        expect(
+          unnarrowed(`val n = 1; ${guard('shapeAt', 'n')}`, 'shapeAt')
+        ).toEqual([]);
+      });
+
+      it('does not match two bindings that hold the same value', () => {
+        expect(
+          unnarrowed(
+            `val a = 1; val b = 1; ${guard('shapeAt', 'a', 'b')}`,
+            'shapeAt'
+          )
+        ).toHaveLength(1);
+      });
+
+      it('does not match a lambda parameter that shadows a binding', () => {
+        const source =
+          "val n = 1; if (shapeAt(n) != null) ((n) -> 'id: ' + shapeAt(n).id)(2) else ''";
+        expect(unnarrowed(source, 'shapeAt')).toHaveLength(1);
+      });
+
+      it('reuses a null check for the same global', () => {
+        expect(
+          unnarrowed(guard('shapeNamed', 'axisScale'), 'shapeNamed')
+        ).toEqual([]);
+      });
+
+      it('reuses a null check for the same property read', () => {
+        expect(unnarrowed(guard('shapeAt', 'config.size'), 'shapeAt')).toEqual(
+          []
+        );
+      });
+
+      it('reuses a null check for the same index read', () => {
+        expect(unnarrowed(guard('shapeFor', 'items[0]'), 'shapeFor')).toEqual(
+          []
+        );
+      });
+
+      it('does not match different index reads', () => {
+        expect(
+          unnarrowed(guard('shapeFor', 'items[0]', 'items[1]'), 'shapeFor')
+        ).toHaveLength(1);
+      });
+
+      it('does not match different property reads', () => {
+        expect(
+          unnarrowed(guard('shapeAt', 'config.size', 'config.depth'), 'shapeAt')
+        ).toHaveLength(1);
+      });
+    });
+
+    describe('nested calls', () => {
+      it('reuses a null check when a nested call is stable', () => {
+        expect(
+          unnarrowed(guard('shapeAt', 'count()'), 'shapeAt', 'count')
+        ).toEqual([]);
+      });
+
+      it('does not reuse a null check when a nested call is not stable', () => {
+        expect(unnarrowed(guard('shapeAt', 'count()'), 'shapeAt')).toHaveLength(
+          1
+        );
+      });
+    });
+
+    describe('arguments without a stable identity', () => {
+      it('does not match lambda arguments', () => {
+        expect(
+          unnarrowed(guard('shapeFor', '(x) -> x'), 'shapeFor')
+        ).toHaveLength(1);
+      });
+
+      it('does not match if-expression arguments', () => {
+        expect(
+          unnarrowed(guard('shapeFor', 'if (true) 1 else 2'), 'shapeFor')
+        ).toHaveLength(1);
+      });
+    });
+
+    describe('method calls', () => {
+      const guarded = (second: string) =>
+        `if (currentCircle().labelAt(1) != null) 'label: ' + currentCircle().labelAt(${second}) else ''`;
+      const runtime = stableRuntime(['currentCircle'], ['labelAt']);
+
+      it('reuses a null check for the same receiver and arguments', () => {
+        expect(
+          diagnosticsWith(NULLABLE_STRING_PLUS, guarded('1'), runtime)
+        ).toEqual([]);
+      });
+
+      it('does not reuse a null check for a different argument', () => {
+        expect(
+          diagnosticsWith(NULLABLE_STRING_PLUS, guarded('2'), runtime)
+        ).toHaveLength(1);
+      });
     });
   });
 

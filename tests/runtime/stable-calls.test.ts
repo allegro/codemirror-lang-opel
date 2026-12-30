@@ -3,8 +3,6 @@ import type { OpelCallable, OpelOptions, OpelRuntime } from '../../src/types';
 import { geometryRuntime } from '../support/geometry-runtime';
 import { lint } from '../support/test-utils';
 
-// What an unnarrowed repeat of each call reports. Narrowing is observed through
-// these messages, so unrelated diagnostics never decide a test.
 const NULLABLE_SHAPE_PROPERTY =
   'Property "id" is only defined for some variants';
 const NULLABLE_STRING_PLUS =
@@ -157,17 +155,26 @@ describe('stable calls', () => {
   });
 
   describe('overloads', () => {
-    it('does not narrow a call that several signatures could match', () => {
+    const guarded =
+      "if (currentShape() != null) 'id: ' + currentShape().id else ''";
+
+    it('narrows a call when every signature it could match is stable', () => {
       const runtime = withCurrentShapeSignatures([
         { parameters: [], returns: { $ref: 'Shape' }, stable: true },
         { parameters: [], returns: { $ref: 'Shape' }, stable: true },
       ]);
       expect(
-        diagnosticsWith(
-          NULLABLE_SHAPE_PROPERTY,
-          "if (currentShape() != null) 'id: ' + currentShape().id else ''",
-          runtime
-        )
+        diagnosticsWith(NULLABLE_SHAPE_PROPERTY, guarded, runtime)
+      ).toEqual([]);
+    });
+
+    it('does not narrow a call when one signature it could match is not stable', () => {
+      const runtime = withCurrentShapeSignatures([
+        { parameters: [], returns: { $ref: 'Shape' }, stable: true },
+        { parameters: [], returns: { $ref: 'Shape' } },
+      ]);
+      expect(
+        diagnosticsWith(NULLABLE_SHAPE_PROPERTY, guarded, runtime)
       ).toHaveLength(1);
     });
   });

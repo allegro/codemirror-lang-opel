@@ -58,9 +58,9 @@ type StablePath = { root: string; segments: string[] };
 const LAMBDA_RETURN_ROOTS = new WeakMap<OpelSignature, OpelSchema>();
 type Value = SchemaValue & {
   callable?: OpelCallable;
-  // Set by call analysis when a single resolved signature is marked stable.
+  // Set by call analysis when every matching signature is marked stable.
   // The call site turns it into a path and clears it.
-  stableSignatureIndex?: number;
+  stableSignatureKey?: string;
   error?: boolean;
   // A read can produce null outside its inferred schema, such as for an absent key.
   mayReadNull?: boolean;
@@ -3305,8 +3305,14 @@ function analyzeCall(
     mayReadNull: signatures.some((item) =>
       LAMBDA_RETURN_MAY_READ_NULL.has(item)
     ),
-    ...(signatures.length === 1 && signature.stable
-      ? { stableSignatureIndex: callable.signatures.indexOf(signature) }
+    // Identical calls always match the same signatures, so the call is
+    // repeatable when every matching signature is stable.
+    ...(signatures.every((item) => item.stable)
+      ? {
+          stableSignatureKey: signatures
+            .map((item) => callable.signatures.indexOf(item))
+            .join(','),
+        }
       : {}),
   };
 }
@@ -3319,8 +3325,8 @@ function withStableCallPath(
   callee: StablePath | undefined,
   argCount: number
 ): Value {
-  const { stableSignatureIndex, ...rest } = value;
-  if (stableSignatureIndex === undefined) {
+  const { stableSignatureKey, ...rest } = value;
+  if (stableSignatureKey === undefined) {
     return value;
   }
   if (!callee || argCount > 0) {
@@ -3328,7 +3334,7 @@ function withStableCallPath(
   }
   const segments = [...callee.segments];
   const last = segments.length - 1;
-  segments[last] = `${segments[last]}#${stableSignatureIndex}`;
+  segments[last] = `${segments[last]}#${stableSignatureKey}`;
   return applyPathNarrowing(env, {
     ...rest,
     path: { root: callee.root, segments },
@@ -3595,18 +3601,18 @@ function analyzeMethodCall(
     resultValues.push({ schema: ANY_VALUE_SCHEMA, root: receiver.schema });
   }
   // A stable method call needs exactly one receiver alternative to identify it.
-  const stableSignatureIndex =
+  const stableSignatureKey =
     callables.length === 1 &&
     supported.length === alternatives.length &&
     !supported.includes(undefined)
-      ? results[0].stableSignatureIndex
+      ? results[0].stableSignatureKey
       : undefined;
   return {
     schema: createUnionSchema(
       resultValues.map((result) => result.schema),
       resultValues.map((result) => result.root)
     ),
-    ...(stableSignatureIndex !== undefined ? { stableSignatureIndex } : {}),
+    ...(stableSignatureKey !== undefined ? { stableSignatureKey } : {}),
   };
 }
 

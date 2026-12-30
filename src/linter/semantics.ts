@@ -222,6 +222,8 @@ type SemanticContext = {
   deprecated: Set<string>;
   suppressUnknownIdentifierAt: ReadonlySet<number>;
   remainingGuardReplays: number;
+  // Interned identities of stable calls and operators, shared across one analysis.
+  identityIds: Map<string, string>;
 };
 
 function isImpossibleValue(value: Value, ctx: SemanticContext): boolean {
@@ -264,6 +266,7 @@ function createSemanticContext(
     suppressUnknownIdentifierAt:
       options.suppressUnknownIdentifierAt ?? new Set(),
     remainingGuardReplays: MAX_SAVED_GUARD_REPLAYS,
+    identityIds: new Map(),
   };
 }
 
@@ -608,7 +611,7 @@ function analyzeUnary(
       condition: condition
         ? { evaluate: condition.evaluate, negated: !condition.negated }
         : undefined,
-      operandKey: operatorKey('not', [operand]),
+      operandKey: operatorKey(ctx, 'not', [operand]),
     };
   }
   if (invalidFunction) {
@@ -640,7 +643,8 @@ function analyzeUnary(
     )
   ) {
     const isInteger =
-      !hasUnknown && types.every((type) => type === 'integer' || type === 'null');
+      !hasUnknown &&
+      types.every((type) => type === 'integer' || type === 'null');
     schema = {
       type: isInteger ? 'integer' : 'number',
     };
@@ -648,7 +652,7 @@ function analyzeUnary(
   return {
     schema,
     error: operand.error,
-    operandKey: operatorKey('negate', [operand]),
+    operandKey: operatorKey(ctx, 'negate', [operand]),
   };
 }
 
@@ -1627,7 +1631,7 @@ function analyzeFunctionCall(
     !value.path && !env.has(name)
       ? { root: 'function', segments: [name] }
       : undefined;
-  return withStableCallPath(env, result, callee, args);
+  return withStableCallPath(env, ctx, result, callee, args);
 }
 
 // Parameters remain unknown; calls check arity but do not specialize the body.
@@ -1710,6 +1714,7 @@ function analyzePostfixExpression(
       const receiver = value;
       value = withStableCallPath(
         env,
+        ctx,
         analyzeMethodCall(receiver, name, args, method, ctx, argNodes),
         receiver.path && {
           root: receiver.path.root,
@@ -2286,6 +2291,7 @@ function analyzeOperators(
           operandKey:
             equalityOperators.length === 1 && values.length === 2
               ? operatorKey(
+                  ctx,
                   equalityOperators[0].name,
                   values,
                   haveSameKnownType(values[0], values[1], ctx)
@@ -2322,7 +2328,7 @@ function analyzeOrderingComparison(
     error: invalidOperator !== undefined,
     operandKey:
       operators.length === 1 && values.length === 2
-        ? operatorKey(operators[0].name, values)
+        ? operatorKey(ctx, operators[0].name, values)
         : undefined,
   };
 }
@@ -2378,7 +2384,7 @@ function analyzeLogicalOperator(
   }
   const operandKey =
     operands.length === parts.length
-      ? operatorKey(operator, operands)
+      ? operatorKey(ctx, operator, operands)
       : undefined;
   return {
     schema: { type: 'boolean' },
@@ -3359,56 +3365,73 @@ function analyzeCall(
   };
 }
 
+// Identities are interned: each distinct identity gets a short id, and a
+// compound identity (an operator or a call) is built from its operands' ids
+// rather than their text. Keys therefore stay small however deeply expressions
+// nest, and two identities share an id exactly when they are the same.
+function internIdentity(ctx: SemanticContext, identity: string): string {
+  let id = ctx.identityIds.get(identity);
+  if (id === undefined) {
+    id = `#${ctx.identityIds.size}`;
+    ctx.identityIds.set(identity, id);
+  }
+  return id;
+}
+
 // Literals, and bindings that hold one, are keyed by kind plus value, so quote
 // style is ignored while `1`, `1.0` and `'1'` stay distinct. Other bindings,
 // globals, property reads and stable calls are keyed by their path. Anything
 // else has no stable identity.
-function stableOperandKey(value: Value): string | undefined {
+function stableOperandKey(
+  value: Value,
+  ctx: SemanticContext
+): string | undefined {
   if (value.error) {
     return undefined;
   }
   // Bindings are immutable, so a binding that holds a literal is that literal.
   const { literal } = value;
   if (literal === null) {
-    return 'null';
+    return internIdentity(ctx, 'null');
   }
   switch (typeof literal) {
     case 'string':
-      return `string:${JSON.stringify(literal)}`;
+      return internIdentity(ctx, `string:${JSON.stringify(literal)}`);
     case 'boolean':
-      return `boolean:${literal}`;
+      return internIdentity(ctx, `boolean:${literal}`);
     case 'number': {
       // The runtime keeps a number's scale: `1`, `1.0` and `1.50` are different
       // arguments, and `1.50` prints as "1.50".
       const key = numericLiteralKey(value);
-      return key === undefined ? undefined : `number:${key}`;
+      return key === undefined
+        ? undefined
+        : internIdentity(ctx, `number:${key}`);
     }
   }
   if (value.operandKey !== undefined) {
     return value.operandKey;
   }
   const path = value.path ?? value.computedPropertyPath;
-  return path ? `path:${stablePathKey(path)}` : undefined;
+  return path ? internIdentity(ctx, `path:${stablePathKey(path)}`) : undefined;
 }
 
 // An operator over operands that all have a stable identity has one too. The
 // operands of a commutative operator are ordered so swapped operands match.
 function operatorKey(
+  ctx: SemanticContext,
   operator: string,
   operands: readonly Value[],
   commutative = false
 ): string | undefined {
-  const keys = operands.map(stableOperandKey);
+  const keys = operands.map((operand) => stableOperandKey(operand, ctx));
   if (keys.includes(undefined)) {
     return undefined;
   }
-  const key = `operator:${operator}:${JSON.stringify(commutative ? keys.sort() : keys)}`;
-  // Each key embeds its operands' keys, so a long chain of operators would
-  // otherwise grow without bound. An expression that large is left unstable.
-  return key.length <= MAX_IDENTITY_KEY_LENGTH ? key : undefined;
+  return internIdentity(
+    ctx,
+    `operator:${operator}:${JSON.stringify(commutative ? keys.sort() : keys)}`
+  );
 }
-
-const MAX_IDENTITY_KEY_LENGTH = 1024;
 
 const ARITHMETIC_OPERATORS: Partial<Record<string, string>> = {
   [NODE.Plus]: '+',
@@ -3441,6 +3464,7 @@ function arithmeticOperandKey(
     operator === NODE.Multiply ||
     (operator === NODE.Plus && numbers(left) && numbers(right));
   return operatorKey(
+    ctx,
     ARITHMETIC_OPERATORS[operator] ?? operator,
     [left, right],
     commutative
@@ -3451,6 +3475,7 @@ function arithmeticOperandKey(
 // so repeated identical calls share a path and therefore share narrowing.
 function withStableCallPath(
   env: Environment,
+  ctx: SemanticContext,
   value: Value,
   callee: StablePath | undefined,
   args: Value[]
@@ -3459,19 +3484,14 @@ function withStableCallPath(
   if (stableSignatureKey === undefined) {
     return value;
   }
-  const argumentKeys = args.map(stableOperandKey);
-  const argumentList = JSON.stringify(argumentKeys);
-  // Each key embeds its arguments' keys, so deeply nested calls are left unstable.
-  if (
-    !callee ||
-    argumentKeys.includes(undefined) ||
-    argumentList.length > MAX_IDENTITY_KEY_LENGTH
-  ) {
+  const argumentKeys = args.map((arg) => stableOperandKey(arg, ctx));
+  if (!callee || argumentKeys.includes(undefined)) {
     return rest;
   }
   const segments = [...callee.segments];
   const last = segments.length - 1;
-  segments[last] = `${segments[last]}(${argumentList})#${stableSignatureKey}`;
+  segments[last] =
+    `${segments[last]}(${JSON.stringify(argumentKeys)})#${stableSignatureKey}`;
   return applyPathNarrowing(env, {
     ...rest,
     path: { root: callee.root, segments },

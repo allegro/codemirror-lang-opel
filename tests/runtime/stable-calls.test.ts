@@ -379,11 +379,20 @@ describe('stable calls', () => {
       ).not.toContainEqual(nullableShapeId);
     });
 
-    it('leaves extremely nested calls unstable instead of growing their identity', () => {
+    it('matches extremely nested calls without growing their identity', () => {
       expect(
         lint(`if (${nested(60)} != null) 'id: ' + ${nested(60)}.id else ''`, {
           runtime,
         })
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('does not match extremely nested calls that differ in the innermost argument', () => {
+      expect(
+        lint(
+          `if (${nested(60)} != null) 'id: ' + ${nested(60).replace('1', '2')}.id else ''`,
+          { runtime }
+        )
       ).toContainEqual(nullableShapeId);
     });
   });
@@ -718,11 +727,20 @@ describe('stable calls', () => {
       ).not.toContainEqual(nullableShapeId);
     });
 
-    it('leaves an extremely nested expression unstable instead of growing its identity', () => {
+    it('matches an extremely nested expression without growing its identity', () => {
       const negations = '!'.repeat(200);
       expect(
         lint(
           `if (shapeFor(${negations}selector) != null) 'id: ' + shapeFor(${negations}selector).id else ''`,
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('does not match extremely nested expressions of different depth', () => {
+      expect(
+        lint(
+          `if (shapeFor(${'!'.repeat(200)}selector) != null) 'id: ' + shapeFor(${'!'.repeat(201)}selector).id else ''`,
           { runtime }
         )
       ).toContainEqual(nullableShapeId);

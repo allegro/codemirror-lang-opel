@@ -221,6 +221,43 @@ else
   }),
 };
 
+const stableCallRuntime: OpelRuntime = {
+  ...geometryRuntime,
+  functions: {
+    ...geometryRuntime.functions,
+    currentShape: {
+      signatures: [
+        { parameters: [], returns: { $ref: 'Shape' }, stable: true },
+      ],
+    },
+    randomShape: {
+      signatures: [{ parameters: [], returns: { $ref: 'Shape' } }],
+    },
+  },
+};
+
+export const StableCallGuard: StoryObj = {
+  name: 'Reuse a null check for a stable call',
+  ...createEditorStory({
+    doc: `if (currentShape() != null)
+  currentShape().id
+else
+  null`,
+    runtime: stableCallRuntime,
+  }),
+};
+
+export const UnstableCallGuard: StoryObj = {
+  name: 'Warn when an unstable call repeats after a null check',
+  ...createEditorStory({
+    doc: `if (randomShape() != null)
+  randomShape().id
+else
+  null`,
+    runtime: stableCallRuntime,
+  }),
+};
+
 export const UnguardedNullableShape: StoryObj = {
   name: 'Warn on unguarded nullable access',
   ...createEditorStory({

@@ -24,6 +24,9 @@ export const geometryRuntime = {
         },
       ],
     },
+    currentShape: {
+      signatures: [{ parameters: [], returns: { $ref: 'Shape' } }],
+    },
     nonNullShape: {
       signatures: [{ parameters: [], returns: { $ref: 'NonNullShape' } }],
     },

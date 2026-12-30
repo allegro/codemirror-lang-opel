@@ -136,6 +136,60 @@ Declare global functions in `runtime.functions`. Callable global schemas, includ
 
 Schema validation allows recursive `$ref` properties but rejects paths deeper than 128 schema objects. Compatibility comparisons beyond 128 distinct recursive pairs are treated as unknown.
 
+### Stable calls
+
+By default the linter treats every call as if it could return a different value each time. After `if (currentShape() != null)`, a second `currentShape()` is still typed as possibly null. Mark a signature `stable` to let the linter reuse a null check for repeated identical calls:
+
+```ts
+const runtime = {
+  functions: {
+    currentShape: {
+      signatures: [
+        { parameters: [], returns: { $ref: 'Shape' }, stable: true },
+      ],
+    },
+    randomShape: {
+      signatures: [{ parameters: [], returns: { $ref: 'Shape' } }],
+    },
+  },
+  schemas: {
+    Shape: {
+      oneOf: [
+        {
+          type: 'object',
+          properties: { id: { type: 'string' } },
+          required: ['id'],
+          additionalProperties: false,
+        },
+        { type: 'null' },
+      ],
+    },
+  },
+} satisfies OpelRuntime;
+```
+
+```text
+if (currentShape() != null) currentShape().id else null   // no warning
+if (randomShape() != null) randomShape().id else null     // warns: Property "id" is only defined for some variants of schema "Shape" (the value can be null). …
+```
+
+`stable` is a promise from the runtime author: within one expression evaluation, the same callee called on the same receiver with the same arguments returns the same value. The library does not verify this. If the promise is wrong, the linter narrows values that can still be null at runtime. The flag only affects linting. It does not appear in completions or hover. A non-boolean `stable` produces an `invalid-metadata` warning and is ignored.
+
+A call is stable when every signature that could match it is marked `stable`. Two calls are the same call when they have the same callee, the same receiver, the same arguments and the same matching signatures. A method call is matched on its receiver as well, as in `currentCircle().label()`. The receiver must be a global, a binding, a property read or a stable call, and exactly one method must match it. A method called on an index read, such as `circles[0].label()`, or on a receiver with several possible types is not matched.
+
+An argument has a stable identity when it is one of:
+
+- a literal: strings are compared by value and ignore quote style, and numbers keep their scale, so `1`, `1.0` and `1.50` are three different arguments, as at runtime
+- a binding or global, a property read such as `config.size`, or an index read with a literal index such as `items[0]`; a binding that holds a literal is the same as that literal, so `val n = 1; shapeAt(n)` matches `shapeAt(1)`
+- another stable call
+- an arithmetic, comparison, logical or unary operation on stable arguments
+
+Lambdas, `if` expressions, unmarked calls and list or map literals have no stable identity. A call that uses one as an argument is never matched.
+
+Operand order is ignored for `*`, for `+` when both sides are numbers (`a + b` with two integers), and for `==` and `!=` when both sides have the same type, such as two strings. Any other operator is order-sensitive. `+` on strings concatenates, so `a + b` and `b + a` stay different unless both are numbers. Mixed-type equality is also order-sensitive, because the runtime converts the right operand to the type of the left one. Chains such as `a + b + c` are not re-associated.
+
+Matching uses the existing narrowing rules, so a check on a stable call works through `&&`, `||` and `else` in the same way as a check on a variable, and is dropped when the `if` ends. A check in one `val` initializer does not narrow calls in another.
+
 ## Development
 
 ### Prerequisites

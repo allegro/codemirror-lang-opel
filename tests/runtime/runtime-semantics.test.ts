@@ -253,6 +253,42 @@ describe('runtime-aware semantics', () => {
     );
   });
 
+  it('says when a property is missing only because the value can be null', () => {
+    expect(
+      lint('maybeUser.id', {
+        runtime: {
+          globals: {
+            maybeUser: {
+              oneOf: [
+                {
+                  type: 'object',
+                  properties: { id: { type: 'integer' } },
+                  required: ['id'],
+                  additionalProperties: false,
+                },
+                { type: 'null' },
+              ],
+            },
+          },
+        },
+      })
+    ).toContainEqual(
+      expect.objectContaining({
+        message: expect.stringContaining(
+          'Property "id" is only defined for some variants (the value can be null).'
+        ),
+      })
+    );
+  });
+
+  it('does not blame null when another variant also lacks the property', () => {
+    expect(lint('choice.name', { runtime })).not.toContainEqual(
+      expect.objectContaining({
+        message: expect.stringContaining('(the value can be null)'),
+      })
+    );
+  });
+
   it('does not duplicate used-before-declaration diagnostics', () => {
     const diagnostics = lint("val a = foo; val foo = 'x'; a", { runtime });
 

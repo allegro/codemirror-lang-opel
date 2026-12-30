@@ -58,6 +58,11 @@ type StablePath = { root: string; segments: string[] };
 const LAMBDA_RETURN_ROOTS = new WeakMap<OpelSignature, OpelSchema>();
 type Value = SchemaValue & {
   callable?: OpelCallable;
+  // Set by call analysis when every matching signature is marked stable.
+  // The call site turns it into a path and clears it.
+  stableSignatureKey?: string;
+  // Identity of a pure expression over operands that all have a stable identity.
+  operandKey?: string;
   error?: boolean;
   // A read can produce null outside its inferred schema, such as for an absent key.
   mayReadNull?: boolean;
@@ -217,6 +222,8 @@ type SemanticContext = {
   deprecated: Set<string>;
   suppressUnknownIdentifierAt: ReadonlySet<number>;
   remainingGuardReplays: number;
+  // Interned identities of stable calls and operators, shared across one analysis.
+  identityIds: Map<string, string>;
 };
 
 function isImpossibleValue(value: Value, ctx: SemanticContext): boolean {
@@ -259,6 +266,7 @@ function createSemanticContext(
     suppressUnknownIdentifierAt:
       options.suppressUnknownIdentifierAt ?? new Set(),
     remainingGuardReplays: MAX_SAVED_GUARD_REPLAYS,
+    identityIds: new Map(),
   };
 }
 
@@ -603,6 +611,7 @@ function analyzeUnary(
       condition: condition
         ? { evaluate: condition.evaluate, negated: !condition.negated }
         : undefined,
+      operandKey: operatorKey(ctx, 'not', [operand]),
     };
   }
   if (invalidFunction) {
@@ -634,12 +643,17 @@ function analyzeUnary(
     )
   ) {
     const isInteger =
-      !hasUnknown && types.every((type) => type === 'integer' || type === 'null');
+      !hasUnknown &&
+      types.every((type) => type === 'integer' || type === 'null');
     schema = {
       type: isInteger ? 'integer' : 'number',
     };
   }
-  return { schema, error: operand.error };
+  return {
+    schema,
+    error: operand.error,
+    operandKey: operatorKey(ctx, 'negate', [operand]),
+  };
 }
 
 function analyzeConditional(
@@ -1611,7 +1625,13 @@ function analyzeFunctionCall(
     return { schema: ANY_VALUE_SCHEMA };
   }
 
-  return analyzeCall(value.callable, args, node, ctx, argNodes);
+  const result = analyzeCall(value.callable, args, node, ctx, argNodes);
+  // Only runtime functions are identified by name; a local binding may shadow one.
+  const callee =
+    !value.path && !env.has(name)
+      ? { root: 'function', segments: [name] }
+      : undefined;
+  return withStableCallPath(env, ctx, result, callee, args);
 }
 
 // Parameters remain unknown; calls check arity but do not specialize the body.
@@ -1691,7 +1711,17 @@ function analyzePostfixExpression(
       const argNodes =
         method.getChild(NODE.Args)?.getChildren(NODE.Expression) ?? [];
       const args = argNodes.map((arg) => analyzeExpression(arg, env, ctx));
-      value = analyzeMethodCall(value, name, args, method, ctx, argNodes);
+      const receiver = value;
+      value = withStableCallPath(
+        env,
+        ctx,
+        analyzeMethodCall(receiver, name, args, method, ctx, argNodes),
+        receiver.path && {
+          root: receiver.path.root,
+          segments: [...receiver.path.segments, name],
+        },
+        args
+      );
     } else if (field) {
       const dot = field.getChild(NODE.Identifier);
       if (dot) {
@@ -1777,10 +1807,23 @@ function analyzePostfixExpression(
               itemValues.map((item) => item.schema),
               itemValues.map((item) => item.root)
             );
+            // A literal index identifies a repeated read without enabling narrowing.
+            const receiverIdentity = value.computedPropertyPath ?? value.path;
             value = {
               schema: itemSchema,
               root: itemValues[0]?.root ?? receiverRoot,
               mayReadNull,
+              ...(receiverIdentity && listIndex !== undefined
+                ? {
+                    computedPropertyPath: {
+                      root: receiverIdentity.root,
+                      segments: [
+                        ...receiverIdentity.segments,
+                        `[${listIndex}]`,
+                      ],
+                    },
+                  }
+                : {}),
             };
           }
         } else if (
@@ -2245,6 +2288,15 @@ function analyzeOperators(
         return {
           schema: { type: 'boolean' },
           ...(condition ? { condition: { evaluate: condition } } : {}),
+          operandKey:
+            equalityOperators.length === 1 && values.length === 2
+              ? operatorKey(
+                  ctx,
+                  equalityOperators[0].name,
+                  values,
+                  haveSameKnownType(values[0], values[1], ctx)
+                )
+              : undefined,
         };
       }
     }
@@ -2271,7 +2323,14 @@ function analyzeOrderingComparison(
   if (invalidOperator) {
     addInvalidFunctionOperandDiagnostic(invalidOperator, ctx);
   }
-  return { ...result, error: invalidOperator !== undefined };
+  return {
+    ...result,
+    error: invalidOperator !== undefined,
+    operandKey:
+      operators.length === 1 && values.length === 2
+        ? operatorKey(ctx, operators[0].name, values)
+        : undefined,
+  };
 }
 
 function analyzeLogicalOperator(
@@ -2323,10 +2382,15 @@ function analyzeLogicalOperator(
     results.set(narrowings, condition);
     return condition;
   }
+  const operandKey =
+    operands.length === parts.length
+      ? operatorKey(ctx, operator, operands)
+      : undefined;
   return {
     schema: { type: 'boolean' },
     condition: { evaluate },
     error: operands.some((operand) => operand.error),
+    ...(operandKey === undefined ? {} : { operandKey }),
   };
 }
 
@@ -2378,6 +2442,7 @@ function analyzeArithmetic(
   let result = values[0];
   for (let index = 0; index < operators.length; index++) {
     const operator = operators[index];
+    const left = result;
     const right = values[index + 1];
     if (!right) {
       break;
@@ -2406,6 +2471,7 @@ function analyzeArithmetic(
           right,
           ctx.runtime
         ),
+        operandKey: arithmeticOperandKey(operator.name, left, right, ctx),
       };
     }
   }
@@ -3287,7 +3353,149 @@ function analyzeCall(
     mayReadNull: signatures.some((item) =>
       LAMBDA_RETURN_MAY_READ_NULL.has(item)
     ),
+    // Identical calls always match the same signatures, so the call is
+    // repeatable when every matching signature is stable.
+    ...(signatures.every((item) => item.stable)
+      ? {
+          stableSignatureKey: signatures
+            .map((item) => callable.signatures.indexOf(item))
+            .join(','),
+        }
+      : {}),
   };
+}
+
+// Identities are interned: each distinct identity gets a short id, and a
+// compound identity (an operator or a call) is built from its operands' ids
+// rather than their text. Keys therefore stay small however deeply expressions
+// nest, and two identities share an id exactly when they are the same.
+function internIdentity(ctx: SemanticContext, identity: string): string {
+  let id = ctx.identityIds.get(identity);
+  if (id === undefined) {
+    id = `#${ctx.identityIds.size}`;
+    ctx.identityIds.set(identity, id);
+  }
+  return id;
+}
+
+// Literals, and bindings that hold one, are keyed by kind plus value, so quote
+// style is ignored while `1`, `1.0` and `'1'` stay distinct. Other bindings,
+// globals, property reads and stable calls are keyed by their path. Anything
+// else has no stable identity.
+function stableOperandKey(
+  value: Value,
+  ctx: SemanticContext
+): string | undefined {
+  if (value.error) {
+    return undefined;
+  }
+  // Bindings are immutable, so a binding that holds a literal is that literal.
+  const { literal } = value;
+  if (literal === null) {
+    return internIdentity(ctx, 'null');
+  }
+  switch (typeof literal) {
+    case 'string':
+      return internIdentity(ctx, `string:${JSON.stringify(literal)}`);
+    case 'boolean':
+      return internIdentity(ctx, `boolean:${literal}`);
+    case 'number': {
+      // The runtime keeps a number's scale: `1`, `1.0` and `1.50` are different
+      // arguments, and `1.50` prints as "1.50".
+      const key = numericLiteralKey(value);
+      return key === undefined
+        ? undefined
+        : internIdentity(ctx, `number:${key}`);
+    }
+  }
+  if (value.operandKey !== undefined) {
+    return value.operandKey;
+  }
+  const path = value.path ?? value.computedPropertyPath;
+  return path ? internIdentity(ctx, `path:${stablePathKey(path)}`) : undefined;
+}
+
+// An operator over operands that all have a stable identity has one too. The
+// operands of a commutative operator are ordered so swapped operands match.
+function operatorKey(
+  ctx: SemanticContext,
+  operator: string,
+  operands: readonly Value[],
+  commutative = false
+): string | undefined {
+  const keys = operands.map((operand) => stableOperandKey(operand, ctx));
+  if (keys.includes(undefined)) {
+    return undefined;
+  }
+  return internIdentity(
+    ctx,
+    `operator:${operator}:${JSON.stringify(commutative ? keys.sort() : keys)}`
+  );
+}
+
+const ARITHMETIC_OPERATORS: Partial<Record<string, string>> = {
+  [NODE.Plus]: '+',
+  [NODE.Minus]: '-',
+  [NODE.Multiply]: '*',
+  [NODE.Divide]: '/',
+};
+
+// The runtime converts the right operand of `==` to the left operand's type, so
+// swapping operands of different types can change the result. Operands of the
+// same known type compare symmetrically.
+function haveSameKnownType(left: Value, right: Value, ctx: SemanticContext) {
+  return [['string'], ['boolean'], ['integer', 'number']].some(
+    (types) =>
+      valueHasOnlyTypes(left, ctx.runtime, types) &&
+      valueHasOnlyTypes(right, ctx.runtime, types)
+  );
+}
+
+function arithmeticOperandKey(
+  operator: string,
+  left: Value,
+  right: Value,
+  ctx: SemanticContext
+): string | undefined {
+  // `+` also concatenates strings, so it commutes only for known numbers.
+  const numbers = (value: Value) =>
+    valueHasOnlyTypes(value, ctx.runtime, ['integer', 'number']);
+  const commutative =
+    operator === NODE.Multiply ||
+    (operator === NODE.Plus && numbers(left) && numbers(right));
+  return operatorKey(
+    ctx,
+    ARITHMETIC_OPERATORS[operator] ?? operator,
+    [left, right],
+    commutative
+  );
+}
+
+// A stable call is identified by its callee, arguments and matching signatures,
+// so repeated identical calls share a path and therefore share narrowing.
+function withStableCallPath(
+  env: Environment,
+  ctx: SemanticContext,
+  value: Value,
+  callee: StablePath | undefined,
+  args: Value[]
+): Value {
+  const { stableSignatureKey, ...rest } = value;
+  if (stableSignatureKey === undefined) {
+    return value;
+  }
+  const argumentKeys = args.map((arg) => stableOperandKey(arg, ctx));
+  if (!callee || argumentKeys.includes(undefined)) {
+    return rest;
+  }
+  const segments = [...callee.segments];
+  const last = segments.length - 1;
+  segments[last] =
+    `${segments[last]}(${JSON.stringify(argumentKeys)})#${stableSignatureKey}`;
+  return applyPathNarrowing(env, {
+    ...rest,
+    path: { root: callee.root, segments },
+  });
 }
 
 function unknownRuntimeSymbolMessage(
@@ -3549,11 +3757,19 @@ function analyzeMethodCall(
     // An unknown receiver alternative may return any schema, so keep that result in the join.
     resultValues.push({ schema: ANY_VALUE_SCHEMA, root: receiver.schema });
   }
+  // A stable method call needs exactly one receiver alternative to identify it.
+  const stableSignatureKey =
+    callables.length === 1 &&
+    supported.length === alternatives.length &&
+    !supported.includes(undefined)
+      ? results[0].stableSignatureKey
+      : undefined;
   return {
     schema: createUnionSchema(
       resultValues.map((result) => result.schema),
       resultValues.map((result) => result.root)
     ),
+    ...(stableSignatureKey !== undefined ? { stableSignatureKey } : {}),
   };
 }
 
@@ -3643,6 +3859,7 @@ function resolvePropertyAccess(
   let hasExplicitSupport = false;
   let hasUnknownVariant = false;
   let mayReadNull = !!receiver.mayReadNull;
+  let nullVariants = 0;
   let unsupported = 0;
   const receiverRoot = schemaRootForValue(receiver);
   const variants = resolveSchemaVariants(
@@ -3662,6 +3879,7 @@ function resolvePropertyAccess(
     const types = getSchemaTypes(variant, resolution.root, ctx.runtime);
     if (types.includes('null')) {
       mayReadNull = true;
+      nullVariants++;
     }
     if (types.some((type) => type !== 'object' && type !== 'never')) {
       unsupported++;
@@ -3747,9 +3965,11 @@ function resolvePropertyAccess(
     const propertyHint = formatPropertyHint(name, properties);
     const hasPossibleSupport = hasUnknownVariant || supports.length > 0;
     error = !hasPossibleSupport;
+    const onlyNullLacksProperty =
+      (receiver.mayReadNull || nullVariants > 0) && unsupported <= nullVariants;
     const message =
       hasExplicitSupport || (receiver.mayReadNull && hasPossibleSupport)
-        ? `Property "${name}" is only defined for some variants${schemaName ? ` of schema "${schemaName}"` : ''}.`
+        ? `Property "${name}" is only defined for some variants${schemaName ? ` of schema "${schemaName}"` : ''}${onlyNullLacksProperty ? ' (the value can be null)' : ''}.`
         : `Property "${name}" is not defined${schemaName ? ` in schema "${schemaName}"` : ''}.`;
     addDiagnostic(
       node,

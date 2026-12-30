@@ -765,6 +765,97 @@ describe('stable calls', () => {
     });
   });
 
+  describe('narrowing parity', () => {
+    const runtime = stableRuntime(['currentShape']);
+    const nullableShapeRadius = expect.objectContaining({
+      message: expect.stringContaining(
+        'Property "radius" is only defined for some variants'
+      ),
+    });
+    const idOnNull = expect.objectContaining({
+      message: expect.stringContaining('Property "id" is not defined'),
+    });
+
+    it('refines a property read on a stable call by an earlier check', () => {
+      expect(
+        lint(
+          "if (currentShape() != null && currentShape().kind == 'circle') currentShape().radius else 0",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeRadius);
+    });
+
+    it('does not refine a property without a check on it', () => {
+      expect(
+        lint('if (currentShape() != null) currentShape().radius else 0', {
+          runtime,
+        })
+      ).toContainEqual(nullableShapeRadius);
+    });
+
+    it('narrows the right side of && by the left side', () => {
+      expect(
+        lint("currentShape() != null && currentShape().id == 'a'", { runtime })
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('narrows the right side of || by the negated left side', () => {
+      expect(
+        lint("currentShape() == null || currentShape().id == 'a'", { runtime })
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('narrows the else branch of a null-equality check', () => {
+      expect(
+        lint("if (currentShape() == null) '' else currentShape().id", {
+          runtime,
+        })
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('narrows the else branch of a not-null check to null', () => {
+      expect(
+        lint("if (currentShape() != null) 'a' else currentShape().id", {
+          runtime,
+        })
+      ).toContainEqual(idOnNull);
+    });
+
+    it('drops narrowing after the if expression has ended', () => {
+      expect(
+        lint("(if (currentShape() != null) 'a' else 'b') + currentShape().id", {
+          runtime,
+        })
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it('does not carry narrowing from one val initializer into the next', () => {
+      expect(
+        lint(
+          'val a = if (currentShape() != null) 1 else 2; val b = currentShape().id; a + b',
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it('does not carry narrowing from a val initializer into the body', () => {
+      expect(
+        lint(
+          'val a = if (currentShape() != null) 1 else 2; currentShape().id',
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it('does not carry narrowing between separate expressions', () => {
+      const guarded = "currentShape() != null && currentShape().id == 'a'";
+      expect(lint(guarded, { runtime })).not.toContainEqual(nullableShapeId);
+      expect(lint('currentShape().id', { runtime })).toContainEqual(
+        nullableShapeId
+      );
+    });
+  });
+
   describe('overloads', () => {
     const source =
       "if (currentShape() != null) 'id: ' + currentShape().id else ''";

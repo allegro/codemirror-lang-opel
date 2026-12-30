@@ -430,6 +430,259 @@ describe('stable calls', () => {
     });
   });
 
+  describe('arithmetic arguments', () => {
+    const runtime = stableRuntime(['shapeAt', 'shapeNamed', 'shapeFor']);
+
+    it('reuses a null check for the same expression', () => {
+      expect(
+        lint(
+          "val n = 1; if (shapeAt(n + 1) != null) 'id: ' + shapeAt(n + 1).id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('does not reuse a null check for a different expression', () => {
+      expect(
+        lint(
+          "val n = 1; if (shapeAt(n + 1) != null) 'id: ' + shapeAt(n + 2).id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it('matches multiplication with the operands swapped', () => {
+      expect(
+        lint(
+          "if (shapeAt(config.size * 2) != null) 'id: ' + shapeAt(2 * config.size).id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('matches addition of numbers with the operands swapped', () => {
+      expect(
+        lint(
+          "if (shapeAt(config.size + 1) != null) 'id: ' + shapeAt(1 + config.size).id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('does not match string concatenation with the operands swapped', () => {
+      expect(
+        lint(
+          "if (shapeNamed(axisScale + 'x') != null) 'id: ' + shapeNamed('x' + axisScale).id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it('matches string concatenation in the same order', () => {
+      expect(
+        lint(
+          "if (shapeNamed(axisScale + 'x') != null) 'id: ' + shapeNamed(axisScale + 'x').id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('does not match addition with an operand of unknown type swapped', () => {
+      expect(
+        lint(
+          "if (shapeFor(selector + 1) != null) 'id: ' + shapeFor(1 + selector).id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it('matches addition with an operand of unknown type in the same order', () => {
+      expect(
+        lint(
+          "if (shapeFor(selector + 1) != null) 'id: ' + shapeFor(selector + 1).id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it.each([['-'], ['/']])(
+      'does not match %s with the operands swapped',
+      (operator) => {
+        expect(
+          lint(
+            `if (shapeFor(config.size ${operator} config.depth) != null) 'id: ' + shapeFor(config.depth ${operator} config.size).id else ''`,
+            { runtime }
+          )
+        ).toContainEqual(nullableShapeId);
+      }
+    );
+
+    it('does not re-associate a chain', () => {
+      expect(
+        lint(
+          "if (shapeFor((config.size + config.depth) + 1) != null) 'id: ' + shapeFor(config.size + (config.depth + 1)).id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it('matches an expression over a stable nested call', () => {
+      expect(
+        lint(
+          "if (shapeAt(count() + 1) != null) 'id: ' + shapeAt(count() + 1).id else ''",
+          { runtime: stableRuntime(['shapeAt', 'count']) }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('does not match an expression over an unstable nested call', () => {
+      expect(
+        lint(
+          "if (shapeAt(count() + 1) != null) 'id: ' + shapeAt(count() + 1).id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+  });
+
+  describe('comparison and logical arguments', () => {
+    const runtime = stableRuntime(['shapeFor']);
+
+    it('reuses a null check for the same comparison', () => {
+      expect(
+        lint(
+          "if (shapeFor(config.size < config.depth) != null) 'id: ' + shapeFor(config.size < config.depth).id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('does not match an ordering comparison with the operands swapped', () => {
+      expect(
+        lint(
+          "if (shapeFor(config.size < config.depth) != null) 'id: ' + shapeFor(config.depth < config.size).id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it.each([['=='], ['!=']])(
+      'matches %s with the operands swapped',
+      (operator) => {
+        expect(
+          lint(
+            `if (shapeFor(config.size ${operator} config.depth) != null) 'id: ' + shapeFor(config.depth ${operator} config.size).id else ''`,
+            { runtime }
+          )
+        ).not.toContainEqual(nullableShapeId);
+      }
+    );
+
+    it('does not match == with !=', () => {
+      expect(
+        lint(
+          "if (shapeFor(config.size == config.depth) != null) 'id: ' + shapeFor(config.size != config.depth).id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it.each([['&&'], ['||']])(
+      'matches %s in the same order and not swapped',
+      (operator) => {
+        expect(
+          lint(
+            `if (shapeFor(selector ${operator} config.size == 1) != null) 'id: ' + shapeFor(selector ${operator} config.size == 1).id else ''`,
+            { runtime }
+          )
+        ).not.toContainEqual(nullableShapeId);
+        expect(
+          lint(
+            `if (shapeFor(selector ${operator} config.size == 1) != null) 'id: ' + shapeFor(config.size == 1 ${operator} selector).id else ''`,
+            { runtime }
+          )
+        ).toContainEqual(nullableShapeId);
+      }
+    );
+  });
+
+  describe('unary arguments', () => {
+    const runtime = stableRuntime(['shapeFor']);
+
+    it('reuses a null check for the same negation', () => {
+      expect(
+        lint(
+          "if (shapeFor(!selector) != null) 'id: ' + shapeFor(!selector).id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('does not match a negation with its operand', () => {
+      expect(
+        lint(
+          "if (shapeFor(!selector) != null) 'id: ' + shapeFor(selector).id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it('reuses a null check for the same numeric negation', () => {
+      expect(
+        lint(
+          "if (shapeFor(-config.size) != null) 'id: ' + shapeFor(-config.size).id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('does not match a numeric negation with its operand', () => {
+      expect(
+        lint(
+          "if (shapeFor(-config.size) != null) 'id: ' + shapeFor(config.size).id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it('matches a few nested negations', () => {
+      expect(
+        lint(
+          "if (shapeFor(!!!selector) != null) 'id: ' + shapeFor(!!!selector).id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('leaves an extremely nested expression unstable instead of growing its identity', () => {
+      const negations = '!'.repeat(200);
+      expect(
+        lint(
+          `if (shapeFor(${negations}selector) != null) 'id: ' + shapeFor(${negations}selector).id else ''`,
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it('matches a negation of a stable nested call', () => {
+      expect(
+        lint(
+          "if (shapeFor(-count()) != null) 'id: ' + shapeFor(-count()).id else ''",
+          { runtime: stableRuntime(['shapeFor', 'count']) }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('does not match a negation of an unstable nested call', () => {
+      expect(
+        lint(
+          "if (shapeFor(-count()) != null) 'id: ' + shapeFor(-count()).id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+  });
+
   describe('overloads', () => {
     const source =
       "if (currentShape() != null) 'id: ' + currentShape().id else ''";

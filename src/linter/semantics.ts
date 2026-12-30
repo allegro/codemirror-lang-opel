@@ -61,6 +61,8 @@ type Value = SchemaValue & {
   // Set by call analysis when every matching signature is marked stable.
   // The call site turns it into a path and clears it.
   stableSignatureKey?: string;
+  // Identity of a pure expression over operands that all have a stable identity.
+  operandKey?: string;
   error?: boolean;
   // A read can produce null outside its inferred schema, such as for an absent key.
   mayReadNull?: boolean;
@@ -606,6 +608,7 @@ function analyzeUnary(
       condition: condition
         ? { evaluate: condition.evaluate, negated: !condition.negated }
         : undefined,
+      operandKey: operatorKey('not', [operand]),
     };
   }
   if (invalidFunction) {
@@ -642,7 +645,11 @@ function analyzeUnary(
       type: isInteger ? 'integer' : 'number',
     };
   }
-  return { schema, error: operand.error };
+  return {
+    schema,
+    error: operand.error,
+    operandKey: operatorKey('negate', [operand]),
+  };
 }
 
 function analyzeConditional(
@@ -2276,6 +2283,10 @@ function analyzeOperators(
         return {
           schema: { type: 'boolean' },
           ...(condition ? { condition: { evaluate: condition } } : {}),
+          operandKey:
+            equalityOperators.length === 1 && values.length === 2
+              ? operatorKey(equalityOperators[0].name, values, true)
+              : undefined,
         };
       }
     }
@@ -2302,7 +2313,14 @@ function analyzeOrderingComparison(
   if (invalidOperator) {
     addInvalidFunctionOperandDiagnostic(invalidOperator, ctx);
   }
-  return { ...result, error: invalidOperator !== undefined };
+  return {
+    ...result,
+    error: invalidOperator !== undefined,
+    operandKey:
+      operators.length === 1 && values.length === 2
+        ? operatorKey(operators[0].name, values)
+        : undefined,
+  };
 }
 
 function analyzeLogicalOperator(
@@ -2354,10 +2372,15 @@ function analyzeLogicalOperator(
     results.set(narrowings, condition);
     return condition;
   }
+  const operandKey =
+    operands.length === parts.length
+      ? operatorKey(operator, operands)
+      : undefined;
   return {
     schema: { type: 'boolean' },
     condition: { evaluate },
     error: operands.some((operand) => operand.error),
+    ...(operandKey === undefined ? {} : { operandKey }),
   };
 }
 
@@ -2409,6 +2432,7 @@ function analyzeArithmetic(
   let result = values[0];
   for (let index = 0; index < operators.length; index++) {
     const operator = operators[index];
+    const left = result;
     const right = values[index + 1];
     if (!right) {
       break;
@@ -2437,6 +2461,7 @@ function analyzeArithmetic(
           right,
           ctx.runtime
         ),
+        operandKey: arithmeticOperandKey(operator.name, left, right, ctx),
       };
     }
   }
@@ -3355,8 +3380,56 @@ function stableOperandKey(value: Value): string | undefined {
       return key === undefined ? undefined : `number:${key}`;
     }
   }
+  if (value.operandKey !== undefined) {
+    return value.operandKey;
+  }
   const path = value.path ?? value.computedPropertyPath;
   return path ? `path:${stablePathKey(path)}` : undefined;
+}
+
+// An operator over operands that all have a stable identity has one too. The
+// operands of a commutative operator are ordered so swapped operands match.
+function operatorKey(
+  operator: string,
+  operands: readonly Value[],
+  commutative = false
+): string | undefined {
+  const keys = operands.map(stableOperandKey);
+  if (keys.includes(undefined)) {
+    return undefined;
+  }
+  const key = `operator:${operator}:${JSON.stringify(commutative ? keys.sort() : keys)}`;
+  // Each key embeds its operands' keys, so a long chain of operators would
+  // otherwise grow without bound. An expression that large is left unstable.
+  return key.length <= MAX_OPERAND_KEY_LENGTH ? key : undefined;
+}
+
+const MAX_OPERAND_KEY_LENGTH = 1024;
+
+const ARITHMETIC_OPERATORS: Partial<Record<string, string>> = {
+  [NODE.Plus]: '+',
+  [NODE.Minus]: '-',
+  [NODE.Multiply]: '*',
+  [NODE.Divide]: '/',
+};
+
+function arithmeticOperandKey(
+  operator: string,
+  left: Value,
+  right: Value,
+  ctx: SemanticContext
+): string | undefined {
+  // `+` also concatenates strings, so it commutes only for known numbers.
+  const numbers = (value: Value) =>
+    valueHasOnlyTypes(value, ctx.runtime, ['integer', 'number']);
+  const commutative =
+    operator === NODE.Multiply ||
+    (operator === NODE.Plus && numbers(left) && numbers(right));
+  return operatorKey(
+    ARITHMETIC_OPERATORS[operator] ?? operator,
+    [left, right],
+    commutative
+  );
 }
 
 // A stable call is identified by its callee, arguments and matching signatures,

@@ -414,6 +414,68 @@ export function receiverMembersAt(
   return { fields, methods };
 }
 
+type InspectedSymbol = { value: Value } | { callables: OpelCallable[] };
+
+// Resolve the value or callables an identifier refers to, as hover reports them.
+export function inspectSymbol(
+  identifier: SyntaxNode,
+  source: string,
+  context: RuntimeContext
+): InspectedSymbol | undefined {
+  const parent = identifier.parent;
+  if (!parent) {
+    return;
+  }
+  if (parent.name === NODE.SingleParam || parent.name === NODE.MultiParam) {
+    return { value: { schema: ANY_VALUE_SCHEMA } };
+  }
+
+  const name = source.slice(identifier.from, identifier.to);
+  const ctx = createSemanticContext(source, context);
+  const env = environmentAt(identifier, identifier.from, ctx);
+  let value: Value | undefined;
+  switch (parent.name) {
+    case NODE.NamedValue:
+    case NODE.FunctionCall:
+      value = lookupIdentifier(name, env, ctx);
+      break;
+    case NODE.VariableName: {
+      const initializer = parent.parent?.getChild(NODE.Expression);
+      value = initializer
+        ? analyzeExpression(initializer, env, ctx)
+        : undefined;
+      break;
+    }
+    case NODE.MethodCall:
+    case NODE.FieldAccess: {
+      const prefix = parent.parent?.parent?.getChild(NODE.Primary);
+      if (!prefix) {
+        return;
+      }
+      const receiver = analyzeExpression(prefix, env, ctx);
+      if (receiver.error) {
+        return;
+      }
+      if (parent.name === NODE.MethodCall) {
+        const callables = [
+          ...new Set(
+            resolveMethods(receiver, name, ctx).filter(
+              (callable): callable is OpelCallable => callable != null
+            )
+          ),
+        ];
+        return callables.length ? { callables } : undefined;
+      }
+      value = resolvePropertyAccess(receiver, name, undefined, env, ctx);
+      if (typeof value.schema === 'boolean') {
+        return;
+      }
+      break;
+    }
+  }
+  return value && !value.error ? { value } : undefined;
+}
+
 function analyzeScopeBody(
   body: SyntaxNode,
   env: Environment,
@@ -634,7 +696,8 @@ function analyzeUnary(
     )
   ) {
     const isInteger =
-      !hasUnknown && types.every((type) => type === 'integer' || type === 'null');
+      !hasUnknown &&
+      types.every((type) => type === 'integer' || type === 'null');
     schema = {
       type: isInteger ? 'integer' : 'number',
     };
@@ -2664,11 +2727,33 @@ export function completionSchemaDescription(
   runtime: OpelRuntime,
   returnSignature?: OpelSignature
 ): string {
-  const root =
-    (returnSignature && LAMBDA_RETURN_ROOTS.get(returnSignature)) ?? schema;
-  const mayReadNull =
+  return describeCompletionType(
+    schema,
+    (returnSignature && LAMBDA_RETURN_ROOTS.get(returnSignature)) ?? schema,
     returnSignature !== undefined &&
-    LAMBDA_RETURN_MAY_READ_NULL.has(returnSignature);
+      LAMBDA_RETURN_MAY_READ_NULL.has(returnSignature),
+    runtime,
+    returnSignature !== undefined
+  );
+}
+
+// Describe a value as hover shows it, including its base type for named schemas.
+export function describeSymbolType(
+  { schema, root = schema, mayReadNull = false }: CompletionValue,
+  runtime: OpelRuntime
+): string {
+  return withIsolatedSchemaRoots(() =>
+    describeCompletionType(schema, root, mayReadNull, runtime, true)
+  );
+}
+
+function describeCompletionType(
+  schema: OpelSchema,
+  root: OpelSchema,
+  mayReadNull: boolean,
+  runtime: OpelRuntime,
+  includeBaseType: boolean
+): string {
   const name = schemaDisplayName(schema, runtime);
   if (name === undefined) {
     const description = schemaDescription(schema, root, runtime, new Set(), {
@@ -2685,7 +2770,7 @@ export function completionSchemaDescription(
     );
     return alreadyNullable ? description : `null | ${description}`;
   }
-  if (!returnSignature) {
+  if (!includeBaseType) {
     return name;
   }
 
@@ -2693,6 +2778,26 @@ export function completionSchemaDescription(
     completionBaseType({ schema, root, mayReadNull }, runtime)
   );
   return `${name} (${type})`;
+}
+
+export function describeSignature(
+  name: string,
+  signature: OpelSignature,
+  runtime: OpelRuntime
+): string {
+  const parameters = signature.parameters.map(({ name, schema, optional }) => {
+    const type = completionSchemaDescription(schema, runtime);
+    if (typeof name === 'string' && name) {
+      return `${name}${optional ? '?' : ''}: ${type}`;
+    }
+    return optional ? `[${type}]` : type;
+  });
+  const returns = completionSchemaDescription(
+    signature.returns,
+    runtime,
+    signature
+  );
+  return `${name}(${parameters.join(', ')}): ${returns}`;
 }
 
 // Keep cycle detection local to each path.

@@ -139,6 +139,42 @@ describe('symbol hover', () => {
     ).toBe('report(): boolean');
   });
 
+  it('shows narrowed types inside an if branch', () => {
+    const runtime: OpelRuntime = {
+      globals: {
+        user: {
+          type: 'object',
+          properties: { name: { type: ['string', 'null'] } },
+        },
+      },
+    };
+    expect(hover('user.na│me', runtime)?.text).toBe('name: string | null');
+    expect(
+      hover('if (user.name != null) user.na│me else null', runtime)?.text
+    ).toBe('name: string');
+    expect(
+      hover('if (user.name == null) user.na│me else null', runtime)?.text
+    ).toBe('name: null');
+    expect(hover('user.name != null && user.na│me', runtime)?.text).toBe(
+      'name: string'
+    );
+  });
+
+  it('shows deprecation messages on runtime globals', () => {
+    const runtime: OpelRuntime = {
+      globals: {
+        legacy: {
+          type: 'string',
+          description: 'Old value.',
+          deprecated: 'Use current.',
+        },
+      },
+    };
+    expect(hover('le│gacy', runtime)?.text).toBe(
+      'legacy: string\nOld value.\nDeprecated: Use current.'
+    );
+  });
+
   it('does not use a neighboring token or an unresolved name', () => {
     const input = 'val axis = 1; axis│ + 2';
     expect(hover(input, undefined, -1)?.symbol).toBe('axis');

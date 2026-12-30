@@ -12,6 +12,7 @@ import { autocompletion } from '@codemirror/autocomplete';
 import { EditorState, Prec } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { opelCompletions } from '../autocomplete';
+import { opelHover } from '../hover';
 import { createRuntimeContext } from '../runtime';
 import type { RuntimeContext } from '../runtime';
 import { OPEL_NODE_NAMES as NODE } from '../syntax/nodes';
@@ -85,10 +86,11 @@ export function createOpelLanguageSupport(runtimeContext: RuntimeContext) {
     autocompletion(),
     completionInfoTheme,
     singleSelection,
+    opelHover(runtimeContext),
   ]);
 }
 
-/// OPEL language support with autocomplete.
+/// OPEL language support with autocomplete and symbol hover.
 export function opel(options: OpelOptions = {}) {
   return createOpelLanguageSupport(
     createRuntimeContext(options.runtime, options.onRuntimeIssues)

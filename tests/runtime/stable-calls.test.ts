@@ -20,7 +20,7 @@ const nullableShapeRadius = expect.objectContaining({
     'Property "radius" is only defined for some variants'
   ),
 });
-const idOnNull = expect.objectContaining({
+const idOnNullShape = expect.objectContaining({
   message: expect.stringContaining('Property "id" is not defined'),
 });
 
@@ -822,7 +822,7 @@ describe('stable calls', () => {
         lint("if (currentShape() != null) 'a' else currentShape().id", {
           runtime,
         })
-      ).toContainEqual(idOnNull);
+      ).toContainEqual(idOnNullShape);
     });
 
     it('drops narrowing after the if expression has ended', () => {
@@ -869,16 +869,62 @@ describe('stable calls', () => {
       ).toContainEqual(nullableShapeId);
     });
 
-    it('narrows two different stable calls independently', () => {
-      const source =
-        "if (currentShape() == null || otherShape() == null) '' else currentShape().id + otherShape().id";
-      expect(lint(source, { runtime })).not.toContainEqual(nullableShapeId);
+    it('narrows each of two stable calls by its own check', () => {
+      expect(
+        lint(
+          "if (currentShape() == null || otherShape() == null) '' else currentShape().id + otherShape().id",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('does not narrow a second stable call by the check on the first', () => {
       expect(
         lint(
           "if (currentShape() == null) '' else currentShape().id + otherShape().id",
           { runtime }
         )
       ).toContainEqual(nullableShapeId);
+    });
+
+    it('drops narrowing after if branches that each check the call', () => {
+      expect(
+        lint(
+          "(if (selector) (if (currentShape() != null) 'a' else 'b') else (if (currentShape() != null) 'c' else 'd')) + currentShape().id",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it('narrows the else branch of an || condition', () => {
+      expect(
+        lint(
+          "if (currentShape() == null || selector) 'x' else currentShape().id",
+          {
+            runtime,
+          }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('does not narrow the then branch of an || condition', () => {
+      expect(
+        lint(
+          "if (currentShape() == null || selector) currentShape().id else ''",
+          {
+            runtime,
+          }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it('narrows a call inside a nested if from an outer branch check', () => {
+      expect(
+        lint(
+          "if (selector) (if (currentShape() == null) '' else currentShape().id) else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
     });
   });
 

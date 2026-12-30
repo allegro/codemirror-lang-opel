@@ -887,10 +887,19 @@ describe('stable calls', () => {
       ).toContainEqual(nullableShapeId);
     });
 
-    it('drops narrowing after if branches that each check the call', () => {
+    it('keeps narrowing when every route into the else branch narrows the call', () => {
       expect(
         lint(
-          "(if (selector) (if (currentShape() != null) 'a' else 'b') else (if (currentShape() != null) 'c' else 'd')) + currentShape().id",
+          "if ((currentShape() == null || selector) && (currentShape() == null || !selector)) 'x' else currentShape().id",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('drops narrowing when one route into the else branch does not narrow the call', () => {
+      expect(
+        lint(
+          "if ((currentShape() == null || selector) && selector) 'x' else currentShape().id",
           { runtime }
         )
       ).toContainEqual(nullableShapeId);

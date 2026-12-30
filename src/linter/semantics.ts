@@ -3859,6 +3859,7 @@ function resolvePropertyAccess(
   let hasExplicitSupport = false;
   let hasUnknownVariant = false;
   let mayReadNull = !!receiver.mayReadNull;
+  let nullVariants = 0;
   let unsupported = 0;
   const receiverRoot = schemaRootForValue(receiver);
   const variants = resolveSchemaVariants(
@@ -3878,6 +3879,7 @@ function resolvePropertyAccess(
     const types = getSchemaTypes(variant, resolution.root, ctx.runtime);
     if (types.includes('null')) {
       mayReadNull = true;
+      nullVariants++;
     }
     if (types.some((type) => type !== 'object' && type !== 'never')) {
       unsupported++;
@@ -3963,9 +3965,11 @@ function resolvePropertyAccess(
     const propertyHint = formatPropertyHint(name, properties);
     const hasPossibleSupport = hasUnknownVariant || supports.length > 0;
     error = !hasPossibleSupport;
+    const onlyNullLacksProperty =
+      (receiver.mayReadNull || nullVariants > 0) && unsupported <= nullVariants;
     const message =
       hasExplicitSupport || (receiver.mayReadNull && hasPossibleSupport)
-        ? `Property "${name}" is only defined for some variants${schemaName ? ` of schema "${schemaName}"` : ''}.`
+        ? `Property "${name}" is only defined for some variants${schemaName ? ` of schema "${schemaName}"` : ''}${onlyNullLacksProperty ? ' (the value can be null)' : ''}.`
         : `Property "${name}" is not defined${schemaName ? ` in schema "${schemaName}"` : ''}.`;
     addDiagnostic(
       node,

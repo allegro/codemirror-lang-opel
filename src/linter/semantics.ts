@@ -3330,17 +3330,15 @@ function analyzeCall(
   };
 }
 
-// Literals are keyed by kind plus value, so quote style is ignored while `1`,
-// `1.0` and `'1'` stay distinct. Bindings, globals, property reads and stable
-// calls are keyed by their path. Anything else has no stable identity.
+// Literals, and bindings that hold one, are keyed by kind plus value, so quote
+// style is ignored while `1`, `1.0` and `'1'` stay distinct. Other bindings,
+// globals, property reads and stable calls are keyed by their path. Anything
+// else has no stable identity.
 function stableOperandKey(value: Value): string | undefined {
   if (value.error) {
     return undefined;
   }
-  const path = value.path ?? value.computedPropertyPath;
-  if (path) {
-    return `path:${stablePathKey(path)}`;
-  }
+  // Bindings are immutable, so a binding that holds a literal is that literal.
   const { literal } = value;
   if (literal === null) {
     return 'null';
@@ -3350,13 +3348,13 @@ function stableOperandKey(value: Value): string | undefined {
       return `string:${JSON.stringify(literal)}`;
     case 'boolean':
       return `boolean:${literal}`;
-    case 'number': {
-      const type = (value.schema as { type?: string }).type;
-      return `${type}:${literal}`;
-    }
-    default:
-      return undefined;
+    case 'number':
+      // `1` and `1.0` are different values at runtime, so the written form
+      // decides the kind; `1.5` and `1.50` are the same decimal.
+      return `${/^-?\d+$/.test(value.numericText ?? '') ? 'integer' : 'decimal'}:${literal}`;
   }
+  const path = value.path ?? value.computedPropertyPath;
+  return path ? `path:${stablePathKey(path)}` : undefined;
 }
 
 // A stable call is identified by its callee, arguments and matching signatures,

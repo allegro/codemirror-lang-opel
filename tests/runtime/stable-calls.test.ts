@@ -1,28 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
-import type {
-  OpelCallable,
-  OpelOptions,
-  OpelRuntime,
-  OpelSchema,
-} from '../../src/types';
+import type { OpelCallable, OpelRuntime, OpelSchema } from '../../src/types';
 import { geometryRuntime } from '../support/geometry-runtime';
 import { lint } from '../support/test-utils';
 
-const NULLABLE_SHAPE_PROPERTY =
-  'Property "id" is only defined for some variants';
-const NULLABLE_STRING_PLUS =
-  "Operator '+' cannot be applied to types 'string' and 'string | null'";
-
-function diagnosticsWith(
-  message: string,
-  source: string,
-  runtime: OpelRuntime,
-  options: Omit<OpelOptions, 'runtime'> = {}
-) {
-  return lint(source, { ...options, runtime }).filter((diagnostic) =>
-    diagnostic.message.includes(message)
-  );
-}
+// What a repeated call reports when the earlier null check did not narrow it.
+const nullableShapeId = expect.objectContaining({
+  message: expect.stringContaining(
+    'Property "id" is only defined for some variants'
+  ),
+});
+const nullableStringPlus = expect.objectContaining({
+  message: expect.stringContaining(
+    "Operator '+' cannot be applied to types 'string' and 'string | null'"
+  ),
+});
 
 const shapeFunction = (parameter: OpelSchema): OpelCallable => ({
   signatures: [
@@ -131,237 +122,306 @@ function withCurrentShapeSignatures(
 
 describe('stable calls', () => {
   describe('repeated function calls', () => {
-    const guarded =
+    const source =
       "if (currentShape() != null) 'id: ' + currentShape().id else ''";
 
     it('reuses a null check for a repeated stable call', () => {
-      expect(
-        diagnosticsWith(
-          NULLABLE_SHAPE_PROPERTY,
-          guarded,
-          stableRuntime(['currentShape'])
-        )
-      ).toEqual([]);
+      const runtime = stableRuntime(['currentShape']);
+      expect(lint(source, { runtime })).not.toContainEqual(nullableShapeId);
     });
 
     it('does not reuse a null check when the call is not marked stable', () => {
-      expect(
-        diagnosticsWith(NULLABLE_SHAPE_PROPERTY, guarded, baseRuntime)
-      ).toHaveLength(1);
+      expect(lint(source, { runtime: baseRuntime })).toContainEqual(
+        nullableShapeId
+      );
     });
 
     it('does not reuse a null check from a different stable function', () => {
+      const runtime = stableRuntime(['currentShape', 'nonNullShape']);
       expect(
-        diagnosticsWith(
-          NULLABLE_SHAPE_PROPERTY,
-          "if (nonNullShape() != null) 'id: ' + currentShape().id else ''",
-          stableRuntime(['currentShape', 'nonNullShape'])
-        )
-      ).toHaveLength(1);
+        lint("if (nonNullShape() != null) 'id: ' + currentShape().id else ''", {
+          runtime,
+        })
+      ).toContainEqual(nullableShapeId);
     });
   });
 
-  describe('calls with arguments', () => {
-    // Reports the unnarrowed read of `.id` from the repeat of a guarded call.
-    const unnarrowed = (source: string, ...stable: string[]) =>
-      diagnosticsWith(NULLABLE_SHAPE_PROPERTY, source, stableRuntime(stable));
-    const guard = (fn: string, first: string, second = first) =>
-      `if (${fn}(${first}) != null) 'id: ' + ${fn}(${second}).id else ''`;
-
-    describe('literal arguments', () => {
-      it('reuses a null check for the same literal', () => {
-        expect(unnarrowed(guard('shapeAt', '1'), 'shapeAt')).toEqual([]);
-      });
-
-      it('does not reuse a null check for a different literal', () => {
-        expect(unnarrowed(guard('shapeAt', '1', '2'), 'shapeAt')).toHaveLength(
-          1
-        );
-      });
-
-      it('ignores the quote style of a string literal', () => {
-        expect(
-          unnarrowed(guard('shapeNamed', "'a'", '"a"'), 'shapeNamed')
-        ).toEqual([]);
-      });
-
-      it('distinguishes a different string literal', () => {
-        expect(
-          unnarrowed(guard('shapeNamed', "'a'", "'b'"), 'shapeNamed')
-        ).toHaveLength(1);
-      });
-
-      it('matches number literals of the same type and value', () => {
-        expect(
-          unnarrowed(guard('shapeScaled', '1', '1.0'), 'shapeScaled')
-        ).toEqual([]);
-        expect(
-          unnarrowed(guard('shapeScaled', '1.5', '1.50'), 'shapeScaled')
-        ).toEqual([]);
-      });
-
-      it('keeps number literals of different values distinct', () => {
-        expect(
-          unnarrowed(guard('shapeScaled', '1', '1.5'), 'shapeScaled')
-        ).toHaveLength(1);
-      });
-
-      it('keeps a number literal and a string literal distinct', () => {
-        expect(
-          unnarrowed(guard('shapeFor', '1', "'1'"), 'shapeFor')
-        ).toHaveLength(1);
-      });
+  describe('literal arguments', () => {
+    it('reuses a null check for the same literal', () => {
+      const runtime = stableRuntime(['shapeAt']);
+      expect(
+        lint("if (shapeAt(1) != null) 'id: ' + shapeAt(1).id else ''", {
+          runtime,
+        })
+      ).not.toContainEqual(nullableShapeId);
     });
 
-    describe('bindings and globals', () => {
-      it('reuses a null check for the same binding', () => {
-        expect(
-          unnarrowed(`val n = 1; ${guard('shapeAt', 'n')}`, 'shapeAt')
-        ).toEqual([]);
-      });
-
-      it('does not match two bindings that hold the same value', () => {
-        expect(
-          unnarrowed(
-            `val a = 1; val b = 1; ${guard('shapeAt', 'a', 'b')}`,
-            'shapeAt'
-          )
-        ).toHaveLength(1);
-      });
-
-      it('does not match a lambda parameter that shadows a binding', () => {
-        const source =
-          "val n = 1; if (shapeAt(n) != null) ((n) -> 'id: ' + shapeAt(n).id)(2) else ''";
-        expect(unnarrowed(source, 'shapeAt')).toHaveLength(1);
-      });
-
-      it('reuses a null check for the same global', () => {
-        expect(
-          unnarrowed(guard('shapeNamed', 'axisScale'), 'shapeNamed')
-        ).toEqual([]);
-      });
-
-      it('reuses a null check for the same property read', () => {
-        expect(unnarrowed(guard('shapeAt', 'config.size'), 'shapeAt')).toEqual(
-          []
-        );
-      });
-
-      it('reuses a null check for a property read on an index read', () => {
-        expect(
-          unnarrowed(guard('shapeFor', 'people[0].name'), 'shapeFor')
-        ).toEqual([]);
-        expect(
-          unnarrowed(
-            guard('shapeFor', 'people[0].name', 'people[1].name'),
-            'shapeFor'
-          )
-        ).toHaveLength(1);
-      });
-
-      it('reuses a null check for the same index read', () => {
-        expect(unnarrowed(guard('shapeFor', 'items[0]'), 'shapeFor')).toEqual(
-          []
-        );
-      });
-
-      it('does not match different index reads', () => {
-        expect(
-          unnarrowed(guard('shapeFor', 'items[0]', 'items[1]'), 'shapeFor')
-        ).toHaveLength(1);
-      });
-
-      it('does not match different property reads', () => {
-        expect(
-          unnarrowed(guard('shapeAt', 'config.size', 'config.depth'), 'shapeAt')
-        ).toHaveLength(1);
-      });
+    it('does not reuse a null check for a different literal', () => {
+      const runtime = stableRuntime(['shapeAt']);
+      expect(
+        lint("if (shapeAt(1) != null) 'id: ' + shapeAt(2).id else ''", {
+          runtime,
+        })
+      ).toContainEqual(nullableShapeId);
     });
 
-    describe('nested calls', () => {
-      it('reuses a null check when a nested call is stable', () => {
-        expect(
-          unnarrowed(guard('shapeAt', 'count()'), 'shapeAt', 'count')
-        ).toEqual([]);
-      });
-
-      it('does not reuse a null check when a nested call is not stable', () => {
-        expect(unnarrowed(guard('shapeAt', 'count()'), 'shapeAt')).toHaveLength(
-          1
-        );
-      });
+    it('ignores the quote style of a string literal', () => {
+      const runtime = stableRuntime(['shapeNamed']);
+      expect(
+        lint(
+          `if (shapeNamed('a') != null) 'id: ' + shapeNamed("a").id else ''`,
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
     });
 
-    describe('arguments without a stable identity', () => {
-      it('does not match lambda arguments', () => {
-        expect(
-          unnarrowed(guard('shapeFor', '(x) -> x'), 'shapeFor')
-        ).toHaveLength(1);
-      });
-
-      it('does not match if-expression arguments', () => {
-        expect(
-          unnarrowed(guard('shapeFor', 'if (true) 1 else 2'), 'shapeFor')
-        ).toHaveLength(1);
-      });
+    it('does not reuse a null check for a different string literal', () => {
+      const runtime = stableRuntime(['shapeNamed']);
+      expect(
+        lint(
+          "if (shapeNamed('a') != null) 'id: ' + shapeNamed('b').id else ''",
+          {
+            runtime,
+          }
+        )
+      ).toContainEqual(nullableShapeId);
     });
 
-    describe('method calls', () => {
-      const guarded = (second: string) =>
-        `if (currentCircle().labelAt(1) != null) 'label: ' + currentCircle().labelAt(${second}) else ''`;
-      const runtime = stableRuntime(['currentCircle'], ['labelAt']);
+    it('does not reuse a null check between an integer and a decimal literal', () => {
+      const runtime = stableRuntime(['shapeScaled']);
+      expect(
+        lint(
+          "if (shapeScaled(1) != null) 'id: ' + shapeScaled(1.0).id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
 
-      it('reuses a null check for the same receiver and arguments', () => {
-        expect(
-          diagnosticsWith(NULLABLE_STRING_PLUS, guarded('1'), runtime)
-        ).toEqual([]);
-      });
+    it('reuses a null check between decimal literals with the same value', () => {
+      const runtime = stableRuntime(['shapeScaled']);
+      expect(
+        lint(
+          "if (shapeScaled(1.5) != null) 'id: ' + shapeScaled(1.50).id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
 
-      it('does not reuse a null check for a different argument', () => {
-        expect(
-          diagnosticsWith(NULLABLE_STRING_PLUS, guarded('2'), runtime)
-        ).toHaveLength(1);
-      });
+    it('does not reuse a null check between a number and a string literal', () => {
+      const runtime = stableRuntime(['shapeFor']);
+      expect(
+        lint("if (shapeFor(1) != null) 'id: ' + shapeFor('1').id else ''", {
+          runtime,
+        })
+      ).toContainEqual(nullableShapeId);
+    });
+  });
+
+  describe('binding and global arguments', () => {
+    it('reuses a null check for the same binding', () => {
+      const runtime = stableRuntime(['shapeAt']);
+      expect(
+        lint(
+          "val n = 1; if (shapeAt(n) != null) 'id: ' + shapeAt(n).id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('reuses a null check between bindings that hold the same literal', () => {
+      const runtime = stableRuntime(['shapeAt']);
+      expect(
+        lint(
+          "val a = 1; val b = 1; if (shapeAt(a) != null) 'id: ' + shapeAt(b).id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('reuses a null check between a binding and the literal it holds', () => {
+      const runtime = stableRuntime(['shapeAt']);
+      expect(
+        lint(
+          "val n = 1; if (shapeAt(n) != null) 'id: ' + shapeAt(1).id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('does not reuse a null check between bindings that hold different literals', () => {
+      const runtime = stableRuntime(['shapeAt']);
+      expect(
+        lint(
+          "val a = 1; val b = 2; if (shapeAt(a) != null) 'id: ' + shapeAt(b).id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it('does not reuse a null check for a lambda parameter that shadows a binding', () => {
+      const runtime = stableRuntime(['shapeAt']);
+      expect(
+        lint(
+          "val n = 1; if (shapeAt(n) != null) ((n) -> 'id: ' + shapeAt(n).id)(2) else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it('reuses a null check for the same global', () => {
+      const runtime = stableRuntime(['shapeNamed']);
+      expect(
+        lint(
+          "if (shapeNamed(axisScale) != null) 'id: ' + shapeNamed(axisScale).id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+  });
+
+  describe('property and index arguments', () => {
+    it('reuses a null check for the same property read', () => {
+      const runtime = stableRuntime(['shapeAt']);
+      expect(
+        lint(
+          "if (shapeAt(config.size) != null) 'id: ' + shapeAt(config.size).id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('does not reuse a null check for a different property read', () => {
+      const runtime = stableRuntime(['shapeAt']);
+      expect(
+        lint(
+          "if (shapeAt(config.size) != null) 'id: ' + shapeAt(config.depth).id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it('reuses a null check for the same index read', () => {
+      const runtime = stableRuntime(['shapeFor']);
+      expect(
+        lint(
+          "if (shapeFor(items[0]) != null) 'id: ' + shapeFor(items[0]).id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('does not reuse a null check for a different index read', () => {
+      const runtime = stableRuntime(['shapeFor']);
+      expect(
+        lint(
+          "if (shapeFor(items[0]) != null) 'id: ' + shapeFor(items[1]).id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it('reuses a null check for a property read on an index read', () => {
+      const runtime = stableRuntime(['shapeFor']);
+      expect(
+        lint(
+          "if (shapeFor(people[0].name) != null) 'id: ' + shapeFor(people[0].name).id else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableShapeId);
+    });
+
+    it('does not reuse a null check for a property read on a different index', () => {
+      const runtime = stableRuntime(['shapeFor']);
+      expect(
+        lint(
+          "if (shapeFor(people[0].name) != null) 'id: ' + shapeFor(people[1].name).id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+  });
+
+  describe('nested call arguments', () => {
+    const source =
+      "if (shapeAt(count()) != null) 'id: ' + shapeAt(count()).id else ''";
+
+    it('reuses a null check when the nested call is stable', () => {
+      const runtime = stableRuntime(['shapeAt', 'count']);
+      expect(lint(source, { runtime })).not.toContainEqual(nullableShapeId);
+    });
+
+    it('does not reuse a null check when the nested call is not stable', () => {
+      const runtime = stableRuntime(['shapeAt']);
+      expect(lint(source, { runtime })).toContainEqual(nullableShapeId);
+    });
+  });
+
+  describe('arguments without a stable identity', () => {
+    const runtime = stableRuntime(['shapeFor']);
+
+    it('does not reuse a null check for lambda arguments', () => {
+      expect(
+        lint(
+          "if (shapeFor((x) -> x) != null) 'id: ' + shapeFor((x) -> x).id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+
+    it('does not reuse a null check for if-expression arguments', () => {
+      expect(
+        lint(
+          "if (shapeFor(if (true) 1 else 2) != null) 'id: ' + shapeFor(if (true) 1 else 2).id else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableShapeId);
+    });
+  });
+
+  describe('method calls with arguments', () => {
+    const runtime = stableRuntime(['currentCircle'], ['labelAt']);
+
+    it('reuses a null check for the same receiver and arguments', () => {
+      expect(
+        lint(
+          "if (currentCircle().labelAt(1) != null) 'label: ' + currentCircle().labelAt(1) else ''",
+          { runtime }
+        )
+      ).not.toContainEqual(nullableStringPlus);
+    });
+
+    it('does not reuse a null check for a different argument', () => {
+      expect(
+        lint(
+          "if (currentCircle().labelAt(1) != null) 'label: ' + currentCircle().labelAt(2) else ''",
+          { runtime }
+        )
+      ).toContainEqual(nullableStringPlus);
     });
   });
 
   describe('repeated method calls', () => {
-    const guarded =
+    const source =
       "if (currentCircle().label() != null) 'label: ' + currentCircle().label() else ''";
 
     it('reuses a null check through a stable receiver chain', () => {
-      expect(
-        diagnosticsWith(
-          NULLABLE_STRING_PLUS,
-          guarded,
-          stableRuntime(['currentCircle'], ['label'])
-        )
-      ).toEqual([]);
+      const runtime = stableRuntime(['currentCircle'], ['label']);
+      expect(lint(source, { runtime })).not.toContainEqual(nullableStringPlus);
     });
 
     it('does not reuse a null check when the method is not stable', () => {
-      expect(
-        diagnosticsWith(
-          NULLABLE_STRING_PLUS,
-          guarded,
-          stableRuntime(['currentCircle'])
-        )
-      ).toHaveLength(1);
+      const runtime = stableRuntime(['currentCircle']);
+      expect(lint(source, { runtime })).toContainEqual(nullableStringPlus);
     });
 
     it('does not reuse a null check when the receiver is not stable', () => {
-      expect(
-        diagnosticsWith(
-          NULLABLE_STRING_PLUS,
-          guarded,
-          stableRuntime([], ['label'])
-        )
-      ).toHaveLength(1);
+      const runtime = stableRuntime([], ['label']);
+      expect(lint(source, { runtime })).toContainEqual(nullableStringPlus);
     });
   });
 
   describe('overloads', () => {
-    const guarded =
+    const source =
       "if (currentShape() != null) 'id: ' + currentShape().id else ''";
 
     it('narrows a call when every signature it could match is stable', () => {
@@ -369,9 +429,7 @@ describe('stable calls', () => {
         { parameters: [], returns: { $ref: 'Shape' }, stable: true },
         { parameters: [], returns: { $ref: 'Shape' }, stable: true },
       ]);
-      expect(
-        diagnosticsWith(NULLABLE_SHAPE_PROPERTY, guarded, runtime)
-      ).toEqual([]);
+      expect(lint(source, { runtime })).not.toContainEqual(nullableShapeId);
     });
 
     it('does not narrow a call when one signature it could match is not stable', () => {
@@ -379,14 +437,12 @@ describe('stable calls', () => {
         { parameters: [], returns: { $ref: 'Shape' }, stable: true },
         { parameters: [], returns: { $ref: 'Shape' } },
       ]);
-      expect(
-        diagnosticsWith(NULLABLE_SHAPE_PROPERTY, guarded, runtime)
-      ).toHaveLength(1);
+      expect(lint(source, { runtime })).toContainEqual(nullableShapeId);
     });
   });
 
   describe('runtime validation', () => {
-    const guarded =
+    const source =
       "if (currentShape() != null) 'id: ' + currentShape().id else ''";
 
     it.each([['yes'], [1], [null]])(
@@ -397,11 +453,9 @@ describe('stable calls', () => {
           { parameters: [], returns: { $ref: 'Shape' }, stable },
         ]);
 
-        expect(
-          diagnosticsWith(NULLABLE_SHAPE_PROPERTY, guarded, runtime, {
-            onRuntimeIssues,
-          })
-        ).toHaveLength(1);
+        expect(lint(source, { runtime, onRuntimeIssues })).toContainEqual(
+          nullableShapeId
+        );
         expect(onRuntimeIssues).toHaveBeenCalledWith([
           expect.objectContaining({
             code: 'invalid-metadata',
@@ -419,7 +473,7 @@ describe('stable calls', () => {
         const runtime = withCurrentShapeSignatures([
           { parameters: [], returns: { $ref: 'Shape' }, stable },
         ]);
-        lint(guarded, { runtime, onRuntimeIssues });
+        lint(source, { runtime, onRuntimeIssues });
         expect(onRuntimeIssues).not.toHaveBeenCalled();
       }
     );
